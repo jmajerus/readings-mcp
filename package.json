@@ -1,0 +1,39 @@
+{
+  "name": "readings-mcp",
+  "version": "0.1.0",
+  "description": "Search, read, cite, and quote non-scholarly short digital readings and shelf-book excerpts",
+  "scripts": {
+    "readings": "tsx --env-file-if-exists=.env src/cli.ts",
+    "index": "tsx --env-file-if-exists=.env src/cli.ts index",
+    "serve": "tsx --env-file-if-exists=.env src/cli.ts serve",
+    "build": "tsc -p tsconfig.build.json",
+    "deploy": "node --env-file-if-exists=.env tools/deploy.mjs",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run"
+  },
+  "license": "PolyForm-Noncommercial-1.0.0",
+  "type": "module",
+  "private": true,
+  "engines": {
+    "node": ">=22"
+  },
+  "dependencies": {
+    "@jmajerus/citekey": "https://github.com/jmajerus/corpus-mcp/releases/download/citekey-v1.1.0/jmajerus-citekey-1.1.0.tgz",
+    "@jmajerus/pdf-text": "https://github.com/jmajerus/corpus-mcp/releases/download/pdf-text-v1.3.0/jmajerus-pdf-text-1.3.0.tgz",
+    "@jmajerus/reader": "https://github.com/jmajerus/corpus-mcp/releases/download/reader-v1.2.0/jmajerus-reader-1.2.0.tgz",
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "@mozilla/readability": "^0.6.0",
+    "better-sqlite3": "^13.2.0",
+    "jose": "^6.3.0",
+    "linkedom": "^0.18.12",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/better-sqlite3": "^9.6.0",
+    "@types/node": "^26.6.11",
+    "mupdf": "^1.28.6",
+    "tsx": "^4.23.15",
+    "typescript": "^7.0.2",
+    "vitest": "^5.1.2"
+  }
+}

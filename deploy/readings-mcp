@@ -1,0 +1,10 @@
+#!/bin/bash
+# readings-mcp's CLI on its server, for the authoring login: `readings-mcp status`, `readings-mcp index`,
+# `readings-mcp reindex`, `readings-mcp ingest <file>`, from any folder. It runs as the readings user
+# with the server's settings, as the service does; sudo asks for authoring's password.
+# npm run deploy installs it in /usr/local/bin.
+set -euo pipefail
+if [ "$(id -un)" != readings ]; then exec sudo runuser -u readings -- "$0" "$@"; fi
+set -a; . /etc/readings-mcp/env; set +a
+cd /opt/readings-mcp/current
+exec node dist/cli.js "$@"

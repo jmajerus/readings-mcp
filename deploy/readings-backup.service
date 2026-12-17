@@ -1,0 +1,14 @@
+[Unit]
+Description=readings-mcp: back up data.db (readings, links, pins, anchors; the index is rebuildable)
+
+[Service]
+Type=oneshot
+User=readings
+Group=readings
+EnvironmentFile=/etc/readings-mcp/env
+WorkingDirectory=/opt/readings-mcp/current
+ExecStart=/usr/bin/node /opt/readings-mcp/current/dist/cli.js backup --dir /var/lib/readings-mcp/backups --keep 14
+NoNewPrivileges=yes
+ProtectSystem=strict
+PrivateTmp=yes
+ReadWritePaths=/var/lib/readings-mcp

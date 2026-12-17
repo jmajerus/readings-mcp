@@ -1,0 +1,9 @@
+[Unit]
+Description=Back up readings-mcp's data.db nightly
+
+[Timer]
+OnCalendar=*-*-* 04:05:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target

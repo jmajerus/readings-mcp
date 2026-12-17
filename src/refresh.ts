@@ -1,0 +1,102 @@
+import { now } from "./db.js";
+import { indexReadings, type IndexSummary } from "./indexer.js";
+import type { Stores } from "./readings.js";
+import { syncZoteroMirror, type ZoteroSyncSummary } from "./zotero.js";
+
+export interface RefreshSummary {
+  trigger: string;
+  started_at: string;
+  finished_at: string;
+  ms: number;
+  zotero: ZoteroSyncSummary | { skipped: true; error?: string };
+  index: IndexSummary;
+}
+
+let inFlight: Promise<RefreshSummary> | null = null;
+
+/**
+ * Runs one full refresh pass: syncs the Zotero mirror slice from holdings-mcp (non-fatal if
+ * holdings-mcp is unreachable so local readings always stay indexable), indexes all active
+ * readings whose files or extractor versions changed, and logs the run in `refresh_runs`.
+ */
+export async function refresh(
+  stores: Stores,
+  options: { trigger?: string; force?: boolean; skipZotero?: boolean } = {},
+): Promise<RefreshSummary> {
+  if (inFlight && !options.force) return inFlight;
+
+  const run = async (): Promise<RefreshSummary> => {
+    const trigger = options.trigger ?? "manual";
+    const startedAt = now();
+    const t0 = Date.now();
+    const logs: string[] = [];
+
+    let zotero: ZoteroSyncSummary | { skipped: true; error?: string } = { skipped: true };
+    let zoteroError: string | null = null;
+
+    if (!options.skipZotero && stores.config.zotero.apiBase && stores.config.zotero.apiBase.toLowerCase() !== "off") {
+      try {
+        zotero = await syncZoteroMirror(stores.data, stores.index, {
+          apiBase: stores.config.zotero.apiBase,
+          library: stores.config.zotero.library,
+          apiKey: stores.config.zotero.apiKey,
+          fetchFn: stores.fetchFn,
+        });
+        logs.push(
+          `zotero: v${zotero.fromVersion}->v${zotero.toVersion}, upserted=${zotero.upserted}, deleted=${zotero.deleted}, linked=${zotero.linked}`,
+        );
+      } catch (err) {
+        zoteroError = err instanceof Error ? err.message : String(err);
+        zotero = { skipped: true, error: zoteroError };
+        logs.push(`zotero: error (${zoteroError})`);
+      }
+    }
+
+    const index = await indexReadings(stores.data, stores.index, {
+      filesDir: stores.config.filesDir,
+      pandocPath: stores.config.pandocPath,
+      force: options.force,
+    });
+    logs.push(
+      `index: total=${index.total}, indexed=${index.indexed}, skipped=${index.skipped}, relabeled=${index.relabeled}, pruned=${index.pruned}, errors=${index.errors.length}`,
+    );
+
+    const finishedAt = now();
+    const ms = Date.now() - t0;
+    const zoteroFetched = "upserted" in zotero ? zotero.upserted : 0;
+
+    stores.index.prepare(`
+      INSERT INTO refresh_runs (trigger, started_at, finished_at, ms, zotero_fetched, indexed, ingested, failed, error, log)
+      VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?)
+    `).run(
+      trigger,
+      startedAt,
+      finishedAt,
+      ms,
+      zoteroFetched,
+      index.indexed,
+      index.errors.length,
+      zoteroError,
+      logs.join("\n"),
+    );
+
+    return { trigger, started_at: startedAt, finished_at: finishedAt, ms, zotero, index };
+  };
+
+  const promise = run().finally(() => {
+    if (inFlight === promise) inFlight = null;
+  });
+  inFlight = promise;
+  return promise;
+}
+
+export function startRefreshLoop(stores: Stores, intervalSeconds: number): () => void {
+  if (!intervalSeconds || intervalSeconds <= 0) return () => {};
+  const timer = setInterval(() => {
+    refresh(stores, { trigger: "timer" }).catch((err) => {
+      console.error("[readings-mcp] scheduled refresh failed:", err);
+    });
+  }, intervalSeconds * 1000);
+  timer.unref();
+  return () => clearInterval(timer);
+}
