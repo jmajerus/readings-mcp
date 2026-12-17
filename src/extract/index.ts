@@ -31,7 +31,8 @@ type Entry = { ord: number; level: number; title: string; path: string; startPag
 /**
  * A PDF's outline with entries titled by a file name taken out (a repository's cover page often
  * bookmarks the merged file's temp name), and each page's section path. `outline` keeps the other
- * entries, each path rebuilt from the entries kept above it; a removed entry still ends the section
+ * entries, each path rebuilt from the entries kept above it and its level raised by one for each
+ * removed entry above it; a removed entry still ends the section
  * before it, so its pages fall under its kept parents, or no section.
  */
 export function cleanOutline(outline: Entry[], pageCount: number): { outline: Entry[]; sections: (string | null)[] } {
@@ -45,7 +46,7 @@ export function cleanOutline(outline: Entry[], pageCount: number): { outline: En
     stack.push({ level: o.level, title: o.title, drop });
     const path = stack.filter((e) => !e.drop).map((e) => e.title).join(" › ");
     marks.push({ ...o, path });
-    if (!drop) kept.push({ ...o, ord: kept.length, path });
+    if (!drop) kept.push({ ...o, ord: kept.length, level: o.level - stack.filter((e) => e.drop).length, path });
   }
   return { outline: kept, sections: sectionPaths(marks, pageCount).map((p) => p || null) };
 }

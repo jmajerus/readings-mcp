@@ -21,10 +21,10 @@ describe("outline titles that are file names", () => {
       { ord: 3, level: 3, title: "I. Obligation", path: "On Political Obligation › tmp.1613509527.pdf.fH3ur › I. Obligation", startPage: 3 },
     ];
     const { outline: kept, sections } = cleanOutline(outline, 5);
-    expect(kept.map((o) => [o.ord, o.path])).toEqual([
-      [0, "On Political Obligation"],
-      [1, "On Political Obligation › Recommended Citation"],
-      [2, "On Political Obligation › I. Obligation"],
+    expect(kept.map((o) => [o.ord, o.level, o.path])).toEqual([
+      [0, 1, "On Political Obligation"],
+      [1, 2, "On Political Obligation › Recommended Citation"],
+      [2, 2, "On Political Obligation › I. Obligation"],
     ]);
     expect(sections).toEqual([
       "On Political Obligation › Recommended Citation",
