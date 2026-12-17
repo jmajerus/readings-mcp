@@ -1,10 +1,14 @@
-import { EXTRACTOR_VERSION as PDF_EXTRACTOR_VERSION, sectionPaths } from "@jmajerus/pdf-text";
+import { EXTRACTOR_VERSION as BASE_PDF_EXTRACTOR_VERSION, sectionPaths } from "@jmajerus/pdf-text";
 import type { ReadingFormat } from "../db.js";
 import { extractPdf } from "../pdf.js";
 import { HTML_EXTRACTOR_VERSION, extractHtml } from "./html.js";
 import { MARKDOWN_EXTRACTOR_VERSION, extractMarkdown } from "./markdown.js";
 import { PANDOC_EXTRACTOR_VERSION, extractWithPandoc } from "./pandoc.js";
+import { extractPdfFrontmatter } from "./pdfMeta.js";
 import type { ExtractedReading } from "./types.js";
+
+/** Combines @jmajerus/pdf-text's version with readings-mcp's PDF frontmatter metadata parser version. */
+export const PDF_EXTRACTOR_VERSION = BASE_PDF_EXTRACTOR_VERSION * 100 + 1;
 
 export type { ExtractedBlock, ExtractedMetadata, ExtractedOutline, ExtractedReading } from "./types.js";
 
@@ -45,7 +49,7 @@ export async function extractReading(
         path: o.path,
         startPage: o.startPage,
       })),
-      metadata: {},
+      metadata: extractPdfFrontmatter(doc.pages, doc.info),
       pdfMetadata: doc.metadata ?? { producer: null, creator: null },
       extractorVersion: PDF_EXTRACTOR_VERSION,
     };
