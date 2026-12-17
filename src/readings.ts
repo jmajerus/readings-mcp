@@ -1028,7 +1028,7 @@ export function filingState(stores: Stores, ref: string, refresh: { notes: strin
     key: link.zotero_key,
     citekey: item?.citekey ?? null,
     relation: link.relation,
-    matched_by: item?.reading_uuid?.toLowerCase() === reading.uuid.toLowerCase() ? "reading_id" : "pinned",
+    matched_by: matchedBy(link, reading.uuid),
   };
   if (!item) {
     const why = link.item?.trashed
@@ -1105,6 +1105,15 @@ export function readingsStatus(stores: Stores) {
 }
 
 /**
+ * How a Zotero link was made, for holdings-mcp's matched_by: "reading_id" when the mirrored item carries this
+ * reading's "Reading-ID:" in Extra (the link survives a rebuild of data.db), else "pinned" (pin_citekey or the admin
+ * page linked it explicitly). Not linked_by, which records who made the link.
+ */
+function matchedBy(link: { item?: { reading_uuid: string | null; trashed: number } }, uuid: string): "reading_id" | "pinned" {
+  return link.item && !link.item.trashed && link.item.reading_uuid?.toLowerCase() === uuid.toLowerCase() ? "reading_id" : "pinned";
+}
+
+/**
  * Feed for holdings-mcp (`GET /api/holdings/readings`, PLAN.md "Suite LAN wire contracts" §2), with a strong
  * SHA-256 ETag. Lists active, indexed readings only. `zotero` is the reading's one Zotero link (a `same` link wins
  * over `excerpt_of`) or null; `citekey` is set only for a pinned or Zotero citekey, otherwise `proposed_citekey`.
@@ -1140,7 +1149,7 @@ export function readingsFeed(stores: Stores) {
       citekey_source: proposed ? null : effective.citekeySource,
       proposed_citekey: proposed ? effective.citekey : null,
       zotero: link
-        ? { library: link.zotero_library, key: link.zotero_key, relation: link.relation, matched_by: link.linked_by ?? null }
+        ? { library: link.zotero_library, key: link.zotero_key, relation: link.relation, matched_by: matchedBy(link, r.uuid) }
         : null,
       sha256: r.sha256,
       updated_at: r.updated_at,

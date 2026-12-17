@@ -10,6 +10,7 @@ import {
   pinPageLabels,
   readReading,
   readingOutline,
+  readingsFeed,
   readingsStatus,
   renderReadingPage,
   resolveReading,
@@ -306,6 +307,12 @@ Keepers trimmed wicks every four hours through winter storms.
       expect(r4.effective.venue).toBe("The Craft of Printing");
       expect(r4.effective.year).toBe(1979);
       expect(r4.effective.itemType).toBe("bookSection");
+
+      // The feed says how each link was made: Reading-ID in Extra, or pinned
+      await indexReadings(env.stores.data, env.stores.index, { filesDir: env.stores.config.filesDir });
+      const feed = readingsFeed(env.stores).payload.readings;
+      expect(feed.find((r) => r.reading_uuid === essay.uuid)?.zotero?.matched_by).toBe("reading_id");
+      expect(feed.find((r) => r.reading_uuid === ch4.uuid)?.zotero).toMatchObject({ key: "BOOK1234", relation: "excerpt_of", matched_by: "pinned" });
 
       // Status reports counts cleanly
       const st = readingsStatus(env.stores);
