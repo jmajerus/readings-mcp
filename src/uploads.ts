@@ -1,5 +1,6 @@
 import { createHash, randomBytes } from "node:crypto";
 import {
+  constants as fsConstants,
   copyFileSync,
   createWriteStream,
   existsSync,
@@ -7,7 +8,6 @@ import {
   mkdirSync,
   readFileSync,
   readdirSync,
-  renameSync,
   rmSync,
   statSync,
   unlinkSync,
@@ -243,16 +243,14 @@ function placeAtomicallyInDir(dir: string, partPath: string, filename: string): 
       const code = (err as NodeJS.ErrnoException).code;
       if (code === "EEXIST") continue;
       if (code === "EXDEV" || code === "EPERM" || code === "ENOTSUP" || code === "EOPNOTSUPP") {
-        // Fallback for SMB/FAT mounts that don't support hard links: write exclusively via temp in same dir
-        if (existsSync(dest)) continue;
-        const localTmp = join(dir, `.upload-${randomBytes(6).toString("hex")}.part`);
+        // Fallback for SMB/FAT mounts that disallow hard links: atomic O_CREAT|O_EXCL copy so concurrent
+        // uploads never overwrite an existing file (retries with next suffix on EEXIST).
         try {
-          copyFileSync(partPath, localTmp);
-          renameSync(localTmp, dest);
+          copyFileSync(partPath, dest, fsConstants.COPYFILE_EXCL);
           rmSync(partPath, { force: true });
           return target;
         } catch (copyErr) {
-          rmSync(localTmp, { force: true });
+          if ((copyErr as NodeJS.ErrnoException).code === "EEXIST") continue;
           throw copyErr;
         }
       }

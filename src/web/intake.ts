@@ -1,9 +1,10 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
+import { PassThrough } from "node:stream";
 import { captureUrl } from "../capture.js";
 import { dismissIntake, fileReading, filingIdent, intakeWorklist } from "../filing.js";
 import { type Stores, ToolError } from "../readings.js";
 import { refresh } from "../refresh.js";
-import { saveUploadBytes, saveUploadStream } from "../uploads.js";
+import { type SaveUploadResult, saveUploadStream } from "../uploads.js";
 import { markSent, sendPrepared } from "../zoteroMcp.js";
 
 const esc = (s: unknown): string =>
@@ -61,31 +62,106 @@ async function readForm(req: IncomingMessage): Promise<URLSearchParams> {
   return new URLSearchParams(Buffer.concat(chunks).toString("utf8"));
 }
 
-/** Minimal multipart/form-data parser for single-file HTML form uploads (fallback when JS is off). */
-async function readMultipartFile(req: IncomingMessage, contentType: string): Promise<{ filename: string; bytes: Uint8Array }> {
+/**
+ * Streams a single-file `multipart/form-data` upload directly into `saveUploadStream()` without
+ * buffering the file body in RAM (uses a tiny rolling tail buffer only to strip the closing
+ * `\r\n--boundary` footer).
+ */
+async function uploadMultipartStream(
+  req: IncomingMessage,
+  contentType: string,
+  stores: Stores,
+  actor: string,
+): Promise<SaveUploadResult> {
   const m = /boundary=(?:"([^"]+)"|([^\s;]+))/i.exec(contentType);
   if (!m) throw new ToolError("Missing multipart boundary.", "bad_upload");
-  const boundary = Buffer.from(`--${m[1] ?? m[2]}`);
-  const chunks: Buffer[] = [];
-  let size = 0;
-  for await (const chunk of req) {
-    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-    size += buf.length;
-    if (size > 205 * 1024 * 1024) throw new ToolError("Upload exceeds 200 MB limit.", "too_large");
-    chunks.push(buf);
+  const boundaryStr = m[1] ?? m[2];
+  const openDelim = Buffer.from(`--${boundaryStr}`);
+  const closeDelim = Buffer.from(`\r\n--${boundaryStr}`);
+  const headerSep = Buffer.from("\r\n\r\n");
+
+  let headerBuf = Buffer.alloc(0);
+  let headerParsed = false;
+  let filename = "upload.bin";
+  let tail = Buffer.alloc(0);
+  let finishedFile = false;
+
+  const fileStream = new PassThrough();
+  let savePromise: Promise<SaveUploadResult> | null = null;
+
+  const startSave = (name: string) => {
+    savePromise = saveUploadStream(stores, name, fileStream, actor);
+    // Prevent unhandled rejection if request errors before we await savePromise
+    savePromise.catch(() => {});
+  };
+
+  try {
+    for await (const rawChunk of req) {
+      const chunk = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk);
+      if (finishedFile) continue;
+
+      if (!headerParsed) {
+        headerBuf = Buffer.concat([headerBuf, chunk]);
+        if (headerBuf.length > 64 * 1024) {
+          throw new ToolError("Multipart headers too large.", "bad_upload");
+        }
+        const bPos = headerBuf.indexOf(openDelim);
+        if (bPos < 0) continue;
+        const hEnd = headerBuf.indexOf(headerSep, bPos + openDelim.length);
+        if (hEnd < 0) continue;
+
+        const headersText = headerBuf.subarray(bPos + openDelim.length, hEnd).toString("utf8");
+        const fnMatch = /filename="([^"]+)"/i.exec(headersText);
+        filename = fnMatch?.[1] || "upload.bin";
+        headerParsed = true;
+        startSave(filename);
+
+        const bodyPiece = headerBuf.subarray(hEnd + 4);
+        headerBuf = Buffer.alloc(0);
+        if (bodyPiece.length) {
+          tail = bodyPiece;
+        }
+      } else {
+        tail = tail.length ? Buffer.concat([tail, chunk]) : chunk;
+      }
+
+      if (headerParsed && tail.length) {
+        const endPos = tail.indexOf(closeDelim);
+        if (endPos >= 0) {
+          if (endPos > 0) {
+            if (!fileStream.write(tail.subarray(0, endPos))) {
+              await new Promise<void>((r) => fileStream.once("drain", r));
+            }
+          }
+          tail = Buffer.alloc(0);
+          finishedFile = true;
+          fileStream.end();
+        } else {
+          // Keep at most `closeDelim.length` bytes in `tail` in case the boundary straddles chunks
+          const safeLen = tail.length - closeDelim.length;
+          if (safeLen > 0) {
+            const flush = tail.subarray(0, safeLen);
+            tail = tail.subarray(safeLen);
+            if (!fileStream.write(flush)) {
+              await new Promise<void>((r) => fileStream.once("drain", r));
+            }
+          }
+        }
+      }
+    }
+
+    if (!headerParsed || !savePromise) {
+      throw new ToolError("Malformed multipart upload (missing file part).", "bad_upload");
+    }
+    if (!finishedFile) {
+      if (tail.length) fileStream.write(tail);
+      fileStream.end();
+    }
+    return await savePromise;
+  } catch (err) {
+    fileStream.destroy(err instanceof Error ? err : new Error(String(err)));
+    throw err;
   }
-  const raw = Buffer.concat(chunks);
-  const start = raw.indexOf(boundary);
-  if (start < 0) throw new ToolError("Malformed multipart body.", "bad_upload");
-  const headerEnd = raw.indexOf(Buffer.from("\r\n\r\n"), start + boundary.length);
-  if (headerEnd < 0) throw new ToolError("Malformed multipart headers.", "bad_upload");
-  const headersText = raw.subarray(start + boundary.length, headerEnd).toString("utf8");
-  const fnMatch = /filename="([^"]+)"/i.exec(headersText);
-  const filename = fnMatch?.[1] || "upload.bin";
-  const bodyStart = headerEnd + 4;
-  const nextBoundary = raw.indexOf(Buffer.from(`\r\n--${m[1] ?? m[2]}`), bodyStart);
-  const bodyEnd = nextBoundary >= 0 ? nextBoundary : raw.length;
-  return { filename, bytes: new Uint8Array(raw.subarray(bodyStart, bodyEnd)) };
 }
 
 function renderIntakePage(stores: Stores, notice?: string | null, error?: string | null): string {
@@ -109,7 +185,7 @@ function renderIntakePage(stores: Stores, notice?: string | null, error?: string
         .map(
           (r) => `
       <tr>
-        <td><input type="checkbox" name="reading" value="${esc(r.key)}" data-ident="${esc(r.ident)}" data-state="${esc(r.state)}"></td>
+        <td><input type="checkbox" name="reading" value="${esc(r.uuid)}" data-ident="${esc(r.ident)}" data-state="${esc(r.state)}"></td>
         <td>
           <strong>${esc(r.title)}</strong>
           ${r.needs_review ? '<span style="margin-left:6px;padding:1px 6px;border-radius:4px;font-size:11px;background:#fef3c7;color:#92400e">review</span>' : ""}
@@ -304,8 +380,7 @@ export async function handleIntakeRoute(
         return true;
       }
       if (ct.toLowerCase().includes("multipart/form-data")) {
-        const { filename, bytes } = await readMultipartFile(req, ct);
-        const result = await saveUploadBytes(stores, filename, bytes, actor);
+        const result = await uploadMultipartStream(req, ct, stores, actor);
         redirect(res, `/admin/intake?notice=${encodeURIComponent(result.message)}`);
         return true;
       }
@@ -325,8 +400,9 @@ export async function handleIntakeRoute(
       return true;
     }
 
-    const readings = form.getAll("reading").filter(Boolean);
-    const idents = readings.map((r) => filingIdent(r.replace(/^reading:/i, "")));
+    const uuids = form.getAll("reading").map((r) => r.replace(/^reading:/i, "").trim()).filter(Boolean);
+    const readings = uuids.map((u) => `reading:${u}`);
+    const idents = uuids.map((u) => filingIdent(u));
 
     if (pathname === "/admin/intake/prepare") {
       if (!readings.length) {

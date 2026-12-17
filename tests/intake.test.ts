@@ -142,6 +142,37 @@ describe("Stage 2: SSRF-safe URL capture", () => {
       expect(dup.deduplicated).toBe(true);
       expect(dup.key).toBe(cap.key);
 
+      // Redirecting URL: initial short URL redirects to a different canonical URL; re-capturing EITHER deduplicates!
+      env.stores.fetchFn = async (input) => {
+        const u = String(input);
+        if (u === "https://example.org/short-link") {
+          return new Response(null, { status: 302, headers: { location: "https://example.org/canonical-article" } });
+        }
+        return new Response(
+          `<!doctype html><html><head><title>Canonical Essay</title></head><body><article><h1>Canonical Essay</h1><p>A long enough body paragraph so Readability extracts full clean text from this redirected article without issue.</p></article></body></html>`,
+          { status: 200, headers: { "content-type": "text/html; charset=utf-8" } },
+        );
+      };
+      const redir1 = await captureUrl(env.stores, { url: "https://example.org/short-link", resolver: publicResolver });
+      expect(redir1.deduplicated).toBe(false);
+      expect(redir1.url).toBe("https://example.org/canonical-article");
+      const redirDupInitial = await captureUrl(env.stores, { url: "https://example.org/short-link", resolver: publicResolver });
+      expect(redirDupInitial.deduplicated).toBe(true);
+      expect(redirDupInitial.key).toBe(redir1.key);
+      const redirDupCanonical = await captureUrl(env.stores, { url: "https://example.org/canonical-article", resolver: publicResolver });
+      expect(redirDupCanonical.deduplicated).toBe(true);
+      expect(redirDupCanonical.key).toBe(redir1.key);
+
+      // Restore paywall/js-shell mock
+      env.stores.fetchFn = async (input) => {
+        const u = String(input);
+        if (u.includes("paywalled")) return new Response("Forbidden", { status: 403 });
+        return new Response("<!doctype html><html><body><div id='app'></div></body></html>", {
+          status: 200,
+          headers: { "content-type": "text/html" },
+        });
+      };
+
       await expect(captureUrl(env.stores, { url: "https://example.org/paywalled", resolver: publicResolver })).rejects.toThrow(/SingleFile/);
       await expect(captureUrl(env.stores, { url: "https://example.org/js-shell", resolver: publicResolver })).rejects.toThrow(/SingleFile/);
 
@@ -218,6 +249,17 @@ Linen thread holds signatures square under repeated opening.
       expect(prep.batch).toHaveLength(3);
       const mintedKeys = prep.readings.map((r) => r.citekey as string);
       expect(mintedKeys).toEqual(["doe2025notesa", "doe2025notesb", "doe2025notesc"]);
+
+      // Skipping a prepared reading releases its citekey reservation, and force re-prepare reuses it cleanly
+      fileReading(env.stores, { readings: [keys[2]], skip: true, reason: "testing release" });
+      const stillReserved = env.stores.data.prepare("SELECT 1 FROM citekey_reservations WHERE citekey = 'doe2025notesc'").get();
+      expect(stillReserved).toBeUndefined();
+      // Re-prepare keys[2] (was skipped, now gets doe2025notesc back!)
+      const reprep = fileReading(env.stores, { readings: [keys[2]] });
+      expect(reprep.readings[0].citekey).toBe("doe2025notesc");
+      // Force re-prepare releases and reclaims doe2025notesc without bumping to suffix 'd'
+      const forceReprep = fileReading(env.stores, { readings: [keys[2]], force: true });
+      expect(forceReprep.readings[0].citekey).toBe("doe2025notesc");
 
       const firstCalls = prep.batch[0].calls;
       expect(firstCalls.map((c) => c.tool)).toEqual(["zotero_add_item", "zotero_batch_update", "zotero_update_item"]);
@@ -323,6 +365,23 @@ Linen thread holds signatures square under repeated opening.
         const up2Json = (await up2.json()) as { path: string; title: string };
         expect(up2Json.path).toBe("browser-drop (2).md");
         expect(up2Json.title).toBe("Second Drop");
+
+        // Streaming multipart/form-data upload fallback (no JS)
+        const boundary = "----ReadingsTestBoundary7MA4YWxkTrZu0gW";
+        const multipartBody =
+          `--${boundary}\r\n` +
+          `Content-Disposition: form-data; name="file"; filename="form-note.md"\r\n` +
+          `Content-Type: text/markdown\r\n\r\n` +
+          `# Multipart Essay\n\nStreamed straight from a browser form without buffering.\r\n` +
+          `--${boundary}--\r\n`;
+        const upMp = await fetch(`${baseUrl}/admin/intake/upload`, {
+          method: "POST",
+          redirect: "manual",
+          headers: { "content-type": `multipart/form-data; boundary=${boundary}` },
+          body: multipartBody,
+        });
+        expect(upMp.status).toBe(303);
+        expect(decodeURIComponent(upMp.headers.get("location") ?? "")).toContain("Multipart Essay");
       } finally {
         await new Promise<void>((r) => srv.close(() => r()));
       }

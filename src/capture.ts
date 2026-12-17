@@ -479,12 +479,44 @@ export async function captureUrl(stores: Stores, params: CaptureUrlParams) {
   const finalUrl = normalizeUrl(preMeta.url ?? current.url.toString());
   const today = new Date().toISOString().slice(0, 10);
 
+  // Also deduplicate if the redirect/canonical finalUrl already exists as an active reading
+  if (!params.force && finalUrl !== normInitial) {
+    const existingFinal = stores.data.prepare(
+      "SELECT uuid FROM readings WHERE status = 'active' AND (url = ? OR source_ref = ?) LIMIT 1",
+    ).get(finalUrl, finalUrl) as { uuid: string } | undefined;
+    if (existingFinal) {
+      const resolved = resolveReading(stores, existingFinal.uuid);
+      return {
+        deduplicated: true,
+        reason: "url_exists",
+        key: resolved.effective.key,
+        uuid: resolved.reading.uuid,
+        citekey: resolved.effective.citekey,
+        citekey_source: resolved.effective.citekeySource,
+        title: resolved.effective.title,
+        authors: resolved.effective.authors,
+        year: resolved.effective.year,
+        date: resolved.effective.date,
+        venue: resolved.effective.venue,
+        url: resolved.effective.url,
+        item_type: resolved.effective.itemType,
+        format: resolved.reading.format,
+        page_count: resolved.file?.page_count ?? null,
+        page_kind: resolved.file?.page_kind ?? (resolved.reading.format === "pdf" ? "page" : "location"),
+        label_source: resolved.file?.label_source ?? null,
+        message: `Already captured as ${resolved.effective.key} ("${resolved.effective.title}"). Pass force: true to archive a new snapshot.`,
+      };
+    }
+  }
+
+  // Keep `normInitial` in source_ref and canonical `finalUrl` in url so re-capturing either
+  // the original redirecting URL or the canonical URL deduplicates cleanly.
   const ing = ingestFile(stores.data, stores.config.filesDir, {
     bytes,
     format,
     filename: filenameFromUrl(current.url, format),
     sourceKind: "url",
-    sourceRef: finalUrl,
+    sourceRef: normInitial,
     title: params.title?.trim() || preMeta.title,
     authors: params.authors?.length ? params.authors : preMeta.authors,
     date: params.date ?? preMeta.date ?? null,

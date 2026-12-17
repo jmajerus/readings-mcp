@@ -1,4 +1,4 @@
-import { blockersOf, citekeyCall, keysTaken, mintAndReserveCitekey, reserveCitekey } from "./citekeys.js";
+import { blockersOf, citekeyCall, keysTaken, mintAndReserveCitekey, releaseCitekey, reserveCitekey } from "./citekeys.js";
 import { buildLocalCsl, formatAuthorsDisplay, resolveEffectiveReading } from "./csl.js";
 import { now, recordChange, type ReadingRow } from "./db.js";
 import { resolveReading, type Stores, ToolError } from "./readings.js";
@@ -230,6 +230,14 @@ export function fileReading(s: Stores, params: FileReadingParams) {
         results.push({ ...base, action: "unchanged", note: "Already linked to Zotero or filing is in flight/sent." });
         continue;
       }
+      // Release any citekey reserved when this reading was previously prepared
+      if (existing?.status === "prepared") {
+        const prevKey = preparedCalls(existing.detail).citekey;
+        if (prevKey) {
+          releaseCitekey(s, prevKey);
+          taken.delete(prevKey.toLowerCase());
+        }
+      }
       const ts = now();
       upsertIntake.run(
         ident, effective.key, "skipped", reading.uuid, null, effective.title,
@@ -275,6 +283,15 @@ export function fileReading(s: Stores, params: FileReadingParams) {
         note: "Prepared earlier; returning the same calls so retries cannot create duplicates.",
       });
       continue;
+    }
+
+    // Re-preparing with force: true replaces an unstarted prepared filing — release its old reservation first.
+    if (existing?.status === "prepared" && params.force) {
+      const prevKey = preparedCalls(existing.detail).citekey;
+      if (prevKey) {
+        releaseCitekey(s, prevKey);
+        taken.delete(prevKey.toLowerCase());
+      }
     }
 
     // Build CSL JSON for zotero_add_item (attach_mode: "none" — readings-mcp owns the files)
