@@ -55,11 +55,14 @@ Public libraries welcome everyone without requiring a purchase.
       expect(feed1.status).toBe(200);
       const etag = feed1.headers.get("etag");
       expect(etag).toMatch(/^"[a-f0-9]{32}"$/);
-      const feedBody = (await feed1.json()) as { version: number; readings: { key: string; citekey: string; indexed: boolean }[] };
+      const feedBody = (await feed1.json()) as { version: number; readings: { reading_uuid: string; former_uuids: string[]; has_text: boolean; zotero: unknown; authors: unknown[] }[] };
       expect(feedBody.version).toBe(1);
       expect(feedBody.readings).toHaveLength(1);
-      expect(feedBody.readings[0].key).toBe(ing.key);
-      expect(feedBody.readings[0].indexed).toBe(true);
+      expect(`reading:${feedBody.readings[0].reading_uuid}`).toBe(ing.key);
+      expect(feedBody.readings[0].has_text).toBe(true);
+      expect(feedBody.readings[0].former_uuids).toEqual([]);
+      expect(feedBody.readings[0].zotero).toBeNull();
+      expect(feedBody.readings[0].authors.every((a) => typeof a === "string")).toBe(true);
 
       const feed304 = await fetch(`${srv.baseUrl}/api/holdings/readings`, { headers: { "if-none-match": etag! } });
       expect(feed304.status).toBe(304);

@@ -832,42 +832,47 @@ export function readingsStatus(stores: Stores) {
   };
 }
 
-/** Feed for holdings-mcp (`GET /api/holdings/readings`), with a strong SHA-256 ETag. */
+/**
+ * Feed for holdings-mcp (`GET /api/holdings/readings`, PLAN.md "Suite LAN wire contracts" §2), with a strong
+ * SHA-256 ETag. Lists active, indexed readings only. `zotero` is the reading's one Zotero link (a `same` link wins
+ * over `excerpt_of`) or null; `citekey` is set only for a pinned or Zotero citekey, otherwise `proposed_citekey`.
+ */
 export function readingsFeed(stores: Stores) {
   const active = stores.data.prepare("SELECT * FROM readings WHERE status = 'active' ORDER BY uuid ASC").all() as ReadingRow[];
-  const readings = active.map((r) => {
+  const aliases = stores.data.prepare("SELECT old_uuid FROM reading_aliases WHERE uuid = ? ORDER BY old_uuid ASC");
+  const readings = active.flatMap((r) => {
     const { effective, file } = loadResolved(stores, r);
-    return {
-      uuid: r.uuid,
-      key: effective.key,
-      citekey: effective.citekey,
-      citekey_source: effective.citekeySource,
+    if (file?.status !== "indexed") return [];
+    const link = effective.links.find((l) => l.relation === "same") ?? effective.links.find((l) => l.relation === "excerpt_of") ?? null;
+    const proposed = effective.citekeySource === "proposed";
+    return [{
+      reading_uuid: r.uuid,
+      former_uuids: (aliases.all(r.uuid) as { old_uuid: string }[]).map((a) => a.old_uuid),
       title: effective.title,
-      authors: effective.authors,
+      authors: effective.authors.map((a) => formatAuthorsDisplay([a])).filter(Boolean),
       year: effective.year,
       date: effective.date,
       venue: effective.venue,
       url: effective.url,
       doi: effective.doi,
       isbn: effective.isbn,
-      pages: effective.pages,
       item_type: effective.itemType,
       format: r.format,
+      has_text: true,
       coverage: r.coverage,
       excerpt_range: r.excerpt_range,
-      source_kind: r.source_kind,
-      page_count: file?.page_count ?? null,
-      page_kind: file?.page_kind ?? (r.format === "pdf" ? "page" : "location"),
-      label_source: file?.label_source ?? null,
-      indexed: file?.status === "indexed",
-      zotero_links: effective.links.map((l) => ({
-        library: l.zotero_library,
-        key: l.zotero_key,
-        relation: l.relation,
-      })),
+      page_count: file.page_count ?? null,
+      page_kind: file.page_kind ?? (r.format === "pdf" ? "page" : "location"),
+      label_source: file.label_source ?? null,
+      citekey: proposed ? null : effective.citekey,
+      citekey_source: proposed ? null : effective.citekeySource,
+      proposed_citekey: proposed ? effective.citekey : null,
+      zotero: link
+        ? { library: link.zotero_library, key: link.zotero_key, relation: link.relation, matched_by: link.linked_by ?? null }
+        : null,
       sha256: r.sha256,
       updated_at: r.updated_at,
-    };
+    }];
   });
   const payload = { version: 1, readings };
   const body = JSON.stringify(payload);
