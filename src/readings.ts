@@ -373,8 +373,8 @@ function pageLabelInfo(stores: Stores, reading: ReadingRow, file: FileRow | null
   if (source === "unpaginated") {
     const pin = stores.data.prepare("SELECT unpaginated FROM label_pins WHERE reading_uuid = ?").get(reading.uuid) as { unpaginated: number } | undefined;
     unpaginated = pin?.unpaginated
-      ? "Pinned as unpaginated (pin_page_labels unpaginated: true): the PDF has no printed page numbers, so its pages have no page_label and passages from it are cited by section. pin_page_labels clear: true undoes it."
-      : `Detected as unpaginated: ${numbering?.detected?.producer ?? "a converter"} made it from a reflowable text and no printed page numbers were found, so its pages have no page_label and passages from it are cited by section. If it does print page numbers, check one with render_page and pin them with pin_page_labels.`;
+      ? "Pinned as unpaginated (pin_page_labels unpaginated: true): the PDF has no printed page numbers, so its pages have no page_label and passages from it are cited by section. pin_page_labels clear: true (in another portal) undoes it."
+      : `Detected as unpaginated: ${numbering?.detected?.producer ?? "a converter"} made it from a reflowable text and no printed page numbers were found, so its pages have no page_label and passages from it are cited by section. If it does print page numbers, check one with render_page and pin them with pin_page_labels (in another portal).`;
   }
   return {
     source,
@@ -388,7 +388,7 @@ function pageLabelInfo(stores: Stores, reading: ReadingRow, file: FileRow | null
     ...(numbering?.unpaginated_hint ? { unpaginated_hint: true } : {}),
     ...(numbering?.notes?.length ? { notes: numbering.notes } : {}),
     ...(source === "file"
-      ? { warning: `page_label is the file position, not a printed number${numbering?.unpaginated_hint ? ", and the PDF may print no page numbers at all" : ""}: check a page with render_page, then pin the numbering with pin_page_labels (ranges of file_page and page_label), or pin_page_labels unpaginated: true if the PDF has no printed page numbers. Until then no page label is sent for it.` }
+      ? { warning: `page_label is the file position, not a printed number${numbering?.unpaginated_hint ? ", and the PDF may print no page numbers at all" : ""}: check a page with render_page, then pin the numbering with pin_page_labels, in another portal (ranges of file_page and page_label), or pin_page_labels unpaginated: true if the PDF has no printed page numbers. Until then no page label is sent for it.` }
       : {}),
     ...(unpaginated ? { note: unpaginated } : {}),
   };
@@ -757,7 +757,7 @@ export async function citePassage(stores: Stores, params: CiteParams) {
     };
     if (reading.format === "pdf" && !pageLabel) {
       if (labelSource === "unpaginated") warnings.push("The PDF is unpaginated (get_reading_outline says whether pinned or detected): it has no printed page numbers, so it is cited by section.");
-      else if (labelSource === "file") warnings.push("The PDF's page labels are only file positions, so no page is cited. Check a page with render_page, then pin the printed numbering with pin_page_labels, or pin_page_labels unpaginated: true if it has no printed page numbers; until then it is cited by section.");
+      else if (labelSource === "file") warnings.push("The PDF's page labels are only file positions, so no page is cited. Check a page with render_page, then pin the printed numbering with pin_page_labels (in another portal), or pin_page_labels unpaginated: true if it has no printed page numbers; until then it is cited by section.");
       else warnings.push("The page has no label, so no page is cited.");
     }
     if (labelSource === "inferred" && pageLabel) warnings.push("The printed page was read from the folios; render_page shows the page if the citation needs checking.");
