@@ -526,7 +526,7 @@ As built in Stage 5 (`src/anchors.ts`), the same API `papers-mcp/src/anchors.ts`
 
 - **`GET /api/readings/items`** (strong ETag, `If-None-Match` → `304`): active, indexed readings only.
   ```json
-  { "version": 1, "items": [{ "reading_uuid": "9c3f8a1e-…", "key": "reading:9c3f8a1e-…",
+  { "version": 1, "items": [{ "reading_uuid": "9c3f8a1e-…", "key": "reading:9c3f8a1e-…", "former_uuids": [],
       "zotero": { "library": "users/827407", "key": "ABCD1234", "relation": "same" },
       "citekey": "doe2025tyranny", "citekey_source": "zotero", "title": "…", "format": "html",
       "coverage": "full", "excerpt_range": null, "sha256": "…", "indexed_at": "2026-12-17T06:00:00.000Z" }] }
@@ -537,7 +537,7 @@ As built in Stage 5 (`src/anchors.ts`), the same API `papers-mcp/src/anchors.ts`
   - No match → `200 { match: false, closest, reading }`.
   - `reading` (ReadingRef) = `{ reading_uuid, key, zotero: { library, key, relation } | null, title, authors, year, citekey, citekey_source, format, coverage, excerpt_range }`.
   - Errors: `400 { error }`, `404 { error: "no-reading" }`, `404 { error: "no-text", reading }`, `409 { error: "ambiguous", readings }`.
-- **Anchor** = `{ reading_uuid, sha256, start_page, start_offset, end_page, end_offset, page_label, end_page_label, label_source, section, paragraph, prefix, suffix, text, reading? }` (pages 0-based and opaque; `reading` is the ligature-restored wording, as `papers-mcp`/`corpus-mcp` anchors carry it). **No `zotero` field**: `quote-mcp` tells `papers-mcp` anchors by their `zotero` object, so a readings anchor routes on `reading_uuid` alone.
+- **Anchor** = `{ reading_uuid, sha256, start_page, start_offset, end_page, end_offset, page_label, end_page_label, label_source, section, paragraph, end_paragraph, prefix, suffix, text, reading? }` (pages 0-based and opaque; `reading` is the ligature-restored wording, as `papers-mcp`/`corpus-mcp` anchors carry it). **No `zotero` field**: `quote-mcp` tells `papers-mcp` anchors by their `zotero` object, so a readings anchor routes on `reading_uuid` alone.
 - **`POST /api/anchors`** `{ quote_id, anchor }`: checks the file (`sha256`), the wording at the offsets, and any ligature `reading`; `201` stored, `200` unchanged or `replaced: true`, `404` `no-reading`/`no-text`, `409` `stale-anchor`.
 - **`DELETE /api/anchors/<quote_id>`**: `204` or `404 { error: "no-anchor" }`.
 - **`GET /api/anchors/changes?since=N`**: `{ log, changes: [{ seq, quote_id, kind, status, anchor, at }], last }`; kinds `stored`, `replaced`, `reanchored`, `orphaned`, `found`, `deleted`. `reanchorAnchors()` runs at the end of every `indexReadings()` (refresh, uploads, URL capture, Paperless) and after every `pin_page_labels` and Zotero link change.

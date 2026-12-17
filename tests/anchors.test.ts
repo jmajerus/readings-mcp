@@ -62,6 +62,15 @@ describe("quote-mcp API: verify, anchors, change log, re-anchoring", () => {
       expect(vb.anchor).not.toHaveProperty("zotero");
       expect(vb.anchor.paragraph).toBe(2);
 
+      // A passage across two paragraphs: the anchor carries both ends, and storing it keeps them
+      const span = verifyPassage(env.stores, { reading: md.key, text: "understanding anything at all. A second thought on scale" }).body as Body;
+      expect(span).toMatchObject({ match: true, paragraph: 2, end_paragraph: 3 });
+      expect(span.anchor).toMatchObject({ paragraph: 2, end_paragraph: 3 });
+      expect(storeAnchor(env.stores, { quote_id: 11, anchor: span.anchor }).status).toBe(201);
+      expect((storeAnchor(env.stores, { quote_id: 11, anchor: span.anchor }).body as { anchor: Record<string, unknown> }).anchor.end_paragraph).toBe(3);
+      expect(deleteAnchor(env.stores, 11).status).toBe(204);
+      expect(items.every((i) => Array.isArray((i as { former_uuids?: unknown }).former_uuids))).toBe(true);
+
       // item and book are aliases for reading
       expect((verifyPassage(env.stores, { item: md.uuid, text: "second thought on scale" }).body as Body).match).toBe(true);
 
@@ -93,9 +102,9 @@ describe("quote-mcp API: verify, anchors, change log, re-anchoring", () => {
 
       // Change log: stored, stored, reanchored, numbered, with a stable log id
       const changes = anchorChanges(env.stores, "0").body as { log: string; changes: { seq: number; quote_id: number; kind: string; anchor: { page_label: string | null } }[]; last: number };
-      expect(changes.changes.map((c) => [c.quote_id, c.kind])).toEqual([[7, "stored"], [9, "stored"], [9, "reanchored"]]);
-      expect(changes.changes[2].anchor.page_label).toBe("83");
-      expect(changes.last).toBe(changes.changes[2].seq);
+      expect(changes.changes.map((c) => [c.quote_id, c.kind])).toEqual([[11, "stored"], [11, "deleted"], [7, "stored"], [9, "stored"], [9, "reanchored"]]);
+      expect(changes.changes[4].anchor.page_label).toBe("83");
+      expect(changes.last).toBe(changes.changes[4].seq);
       const later = anchorChanges(env.stores, String(changes.last)).body as { log: string; changes: unknown[] };
       expect(later.changes).toEqual([]);
       expect(later.log).toBe(changes.log);
@@ -110,7 +119,7 @@ describe("quote-mcp API: verify, anchors, change log, re-anchoring", () => {
       expect(deleteAnchor(env.stores, 7)).toEqual({ status: 204 });
       expect(deleteAnchor(env.stores, 7)).toMatchObject({ status: 404, body: { error: "no-anchor" } });
       const all = anchorChanges(env.stores, "0").body as { changes: { kind: string }[] };
-      expect(all.changes.map((c) => c.kind)).toEqual(["stored", "stored", "reanchored", "orphaned", "deleted"]);
+      expect(all.changes.map((c) => c.kind)).toEqual(["stored", "deleted", "stored", "stored", "reanchored", "orphaned", "deleted"]);
     } finally {
       env.cleanup();
     }

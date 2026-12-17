@@ -43,8 +43,9 @@ export interface Anchor {
   page_label: string | null; end_page_label: string | null;
   label_source: string | null;
   section: string | null;
-  /** The 1-based body paragraph the quote starts in (reflowable formats); null for PDFs and headings. */
+  /** The 1-based body paragraphs the quote starts and ends in (reflowable formats); null for PDFs and headings. */
   paragraph: number | null;
+  end_paragraph: number | null;
   prefix: string; suffix: string; text: string;
   /** The printed reading, when the stored text lost letters to ligatures. */
   reading?: string;
@@ -53,7 +54,7 @@ export interface Anchor {
 interface AnchorRow {
   quote_id: number; reading_uuid: string; sha256: string | null;
   start_page: number; start_offset: number; end_page: number; end_offset: number;
-  page_label: string | null; end_page_label: string | null; label_source: string | null; section: string | null; para_num: number | null;
+  page_label: string | null; end_page_label: string | null; label_source: string | null; section: string | null; para_num: number | null; end_para_num: number | null;
   prefix: string; suffix: string; text: string; reading: string | null; status: "verified" | "orphaned"; created_at: string; updated_at: string;
 }
 
@@ -240,7 +241,7 @@ function anchorOf(db: DB, file: TextFile, a: QuoteAnchor): Anchor {
     reading_uuid: file.reading_uuid, sha256: file.sha256,
     start_page: a.start_page, start_offset: a.start_offset, end_page: a.end_page, end_offset: a.end_offset,
     page_label: labelToSend(s?.label ?? null, file.label_source), end_page_label: labelToSend(e?.label ?? null, file.label_source),
-    label_source: file.label_source, section: s?.section ?? null, paragraph: s?.para_num ?? null,
+    label_source: file.label_source, section: s?.section ?? null, paragraph: s?.para_num ?? null, end_paragraph: e?.para_num ?? null,
     prefix: a.prefix, suffix: a.suffix, text: a.text,
     ...(a.reading && a.reading !== a.text ? { reading: a.reading } : {}),
   };
@@ -249,14 +250,9 @@ function anchorOf(db: DB, file: TextFile, a: QuoteAnchor): Anchor {
 const fromRow = (r: AnchorRow): Anchor => ({
   reading_uuid: r.reading_uuid, sha256: r.sha256,
   start_page: r.start_page, start_offset: r.start_offset, end_page: r.end_page, end_offset: r.end_offset,
-  page_label: r.page_label, end_page_label: r.end_page_label, label_source: r.label_source, section: r.section, paragraph: r.para_num,
+  page_label: r.page_label, end_page_label: r.end_page_label, label_source: r.label_source, section: r.section, paragraph: r.para_num, end_paragraph: r.end_para_num ?? null,
   prefix: r.prefix, suffix: r.suffix, text: r.text, ...(r.reading ? { reading: r.reading } : {}),
 });
-
-/** The paragraph a quote ends in, for the verify answer. */
-function endParagraph(db: DB, uuid: string, page: number): number | null {
-  return (db.prepare("SELECT para_num FROM pages WHERE reading_uuid = ? AND page_index = ?").pluck().get(uuid, page) as number | null | undefined) ?? null;
-}
 
 /**
  * POST /api/verify { reading, text, file_page? } (item and book are accepted for reading): is this text in this
@@ -313,7 +309,7 @@ export function verifyPassage(stores: Stores, body: unknown): ApiAnswer {
       match: true, exact: wanted === text, text, ...restored, locator: locator(anchor.page_label, anchor.end_page_label),
       file_page: anchor.start_page + 1, end_file_page: anchor.end_page + 1, page_label: anchor.page_label, end_page_label: anchor.end_page_label,
       label_source: anchor.label_source, section: anchor.section, paragraph: anchor.paragraph,
-      end_paragraph: endParagraph(stores.index, file.reading_uuid, anchor.end_page),
+      end_paragraph: anchor.end_paragraph,
       anchor, reading: readingRef(res),
     },
   };
@@ -337,18 +333,18 @@ function recordChange(data: DB, quoteId: number, kind: ChangeKind, status: strin
 function writeAnchor(data: DB, quoteId: number, a: Anchor, status: "verified" | "orphaned", at: string): void {
   data.prepare(`
     INSERT INTO anchors (quote_id, reading_uuid, sha256, start_page, start_offset, end_page, end_offset, page_label, end_page_label,
-      label_source, section, para_num, prefix, suffix, text, reading, status, created_at, updated_at)
+      label_source, section, para_num, end_para_num, prefix, suffix, text, reading, status, created_at, updated_at)
     VALUES (@quote_id, @reading_uuid, @sha256, @start_page, @start_offset, @end_page, @end_offset, @page_label, @end_page_label,
-      @label_source, @section, @paragraph, @prefix, @suffix, @text, @reading, @status, @at, @at)
+      @label_source, @section, @paragraph, @end_paragraph, @prefix, @suffix, @text, @reading, @status, @at, @at)
     ON CONFLICT (quote_id) DO UPDATE SET reading_uuid = excluded.reading_uuid, sha256 = excluded.sha256,
       start_page = excluded.start_page, start_offset = excluded.start_offset, end_page = excluded.end_page, end_offset = excluded.end_offset,
       page_label = excluded.page_label, end_page_label = excluded.end_page_label, label_source = excluded.label_source,
-      section = excluded.section, para_num = excluded.para_num, prefix = excluded.prefix, suffix = excluded.suffix, text = excluded.text,
+      section = excluded.section, para_num = excluded.para_num, end_para_num = excluded.end_para_num, prefix = excluded.prefix, suffix = excluded.suffix, text = excluded.text,
       reading = excluded.reading, status = excluded.status, updated_at = excluded.updated_at`)
     .run({
       quote_id: quoteId, reading_uuid: a.reading_uuid, sha256: a.sha256,
       start_page: a.start_page, start_offset: a.start_offset, end_page: a.end_page, end_offset: a.end_offset,
-      page_label: a.page_label, end_page_label: a.end_page_label, label_source: a.label_source, section: a.section, paragraph: a.paragraph,
+      page_label: a.page_label, end_page_label: a.end_page_label, label_source: a.label_source, section: a.section, paragraph: a.paragraph, end_paragraph: a.end_paragraph,
       prefix: a.prefix, suffix: a.suffix, text: a.text, reading: a.reading ?? null, status, at,
     });
 }
@@ -526,8 +522,9 @@ export function itemsFeed(stores: Stores): { body: string; etag: string } {
       | undefined;
     if (!file) return [];
     const ref = readingRef(resolveReading(stores, uuid));
+    const former = stores.data.prepare("SELECT old_uuid FROM reading_aliases WHERE uuid = ? ORDER BY old_uuid").pluck().all(uuid) as string[];
     return [{
-      reading_uuid: ref.reading_uuid, key: ref.key, zotero: ref.zotero, citekey: ref.citekey, citekey_source: ref.citekey_source,
+      reading_uuid: ref.reading_uuid, key: ref.key, former_uuids: former, zotero: ref.zotero, citekey: ref.citekey, citekey_source: ref.citekey_source,
       title: ref.title, format: ref.format, coverage: ref.coverage, excerpt_range: ref.excerpt_range,
       sha256: file.sha256, indexed_at: file.indexed_at,
     }];
