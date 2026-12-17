@@ -1,5 +1,6 @@
 import { now } from "./db.js";
 import { indexReadings, type IndexSummary } from "./indexer.js";
+import { pollPaperless, type PaperlessPollSummary } from "./paperless.js";
 import type { Stores } from "./readings.js";
 import { scanUploads, type UploadScanSummary } from "./uploads.js";
 import { syncZoteroMirror, type ZoteroSyncSummary } from "./zotero.js";
@@ -9,8 +10,10 @@ export interface RefreshSummary {
   started_at: string;
   finished_at: string;
   ms: number;
+  failed: number;
   zotero: ZoteroSyncSummary | { skipped: true; error?: string };
   uploads: UploadScanSummary;
+  paperless: PaperlessPollSummary;
   index: IndexSummary;
 }
 
@@ -21,8 +24,9 @@ let queuedForce: Promise<RefreshSummary> | null = null;
  * Runs one full refresh pass:
  * 1. Syncs the Zotero mirror slice from holdings-mcp (non-fatal if unreachable).
  * 2. Scans `READINGS_UPLOAD_DIR` and auto-ingests any settled new files.
- * 3. Indexes all active readings whose files or extractor versions changed.
- * 4. Logs the run in `refresh_runs`.
+ * 3. Polls Paperless-ngx (when configured) and ingests matching archived PDF/A scans.
+ * 4. Indexes all active readings whose files or extractor versions changed.
+ * 5. Logs the run in `refresh_runs`.
  *
  * Non-forced calls coalesce onto any in-flight refresh. Forced calls serialize behind
  * any active refresh (coalescing redundant queued forced calls) so two refresh passes
@@ -30,7 +34,7 @@ let queuedForce: Promise<RefreshSummary> | null = null;
  */
 export async function refresh(
   stores: Stores,
-  options: { trigger?: string; force?: boolean; skipZotero?: boolean; skipUploads?: boolean } = {},
+  options: { trigger?: string; force?: boolean; skipZotero?: boolean; skipUploads?: boolean; skipPaperless?: boolean } = {},
 ): Promise<RefreshSummary> {
   if (!options.force && inFlight) return inFlight;
   if (options.force && queuedForce) return queuedForce;
@@ -71,6 +75,24 @@ export async function refresh(
       }
     }
 
+    let paperless: PaperlessPollSummary = {
+      configured: Boolean(stores.config.paperless),
+      polled: 0,
+      ingested: 0,
+      deduplicated: 0,
+      skipped: 0,
+      errors: [],
+    };
+    if (!options.skipPaperless) {
+      paperless = await pollPaperless(stores, { skipIndex: true });
+      if (paperless.error) logs.push(`paperless: error (${paperless.error})`);
+      else if (paperless.configured) {
+        logs.push(
+          `paperless: polled=${paperless.polled}, ingested=${paperless.ingested}, dedup=${paperless.deduplicated}, skipped=${paperless.skipped}, errors=${paperless.errors.length}`,
+        );
+      }
+    }
+
     const index = await indexReadings(stores.data, stores.index, {
       filesDir: stores.config.filesDir,
       pandocPath: stores.config.pandocPath,
@@ -83,6 +105,21 @@ export async function refresh(
     const finishedAt = now();
     const ms = Date.now() - t0;
     const zoteroFetched = "upserted" in zotero ? zotero.upserted : 0;
+    const failed =
+      index.errors.length +
+      uploads.errors.length +
+      paperless.errors.length +
+      (zoteroError ? 1 : 0) +
+      (uploads.error ? 1 : 0) +
+      (paperless.error ? 1 : 0);
+
+    const firstError =
+      zoteroError ??
+      uploads.error ??
+      paperless.error ??
+      (uploads.errors[0] ? `upload ${uploads.errors[0].path}: ${uploads.errors[0].error}` : null) ??
+      (paperless.errors[0] ? `paperless:${paperless.errors[0].paperless_id}: ${paperless.errors[0].error}` : null) ??
+      (index.errors[0] ? `index ${index.errors[0].uuid}: ${index.errors[0].message}` : null);
 
     stores.index.prepare(`
       INSERT INTO refresh_runs (trigger, started_at, finished_at, ms, zotero_fetched, indexed, ingested, failed, error, log)
@@ -94,13 +131,13 @@ export async function refresh(
       ms,
       zoteroFetched,
       index.indexed,
-      uploads.ingested,
-      index.errors.length + uploads.errors.length,
-      zoteroError ?? uploads.error ?? null,
+      uploads.ingested + paperless.ingested,
+      failed,
+      firstError,
       logs.join("\n"),
     );
 
-    return { trigger, started_at: startedAt, finished_at: finishedAt, ms, zotero, uploads, index };
+    return { trigger, started_at: startedAt, finished_at: finishedAt, ms, failed, zotero, uploads, paperless, index };
   };
 
   const prev = inFlight;

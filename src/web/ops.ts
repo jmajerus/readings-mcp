@@ -179,7 +179,7 @@ function renderSyncPage(stores: Stores, url: URL, actor: string): string {
             <td class="num">${num(r.ingested ?? 0)}</td>
             <td class="num">${num(r.indexed ?? 0)}</td>
             <td class="num">${r.failed ? badge(String(r.failed), "bad") : "0"}</td>
-            <td>${r.error ? badge("error", "bad") + ` <span class="note">${esc(r.error)}</span>` : badge("ok", "good")}
+            <td>${r.error || (r.failed ?? 0) > 0 ? badge("error", "bad") + (r.error ? ` <span class="note">${esc(r.error)}</span>` : "") : badge("ok", "good")}
               ${r.log ? `<details style="margin-top:4px"><summary class="note">log</summary><pre class="log">${esc(r.log)}</pre></details>` : ""}
             </td>
           </tr>`,
@@ -293,6 +293,17 @@ function renderHealthPage(stores: Stores, actor: string): string {
           <dt>holdings-mcp</dt><dd><code>${esc(cfg.holdingsUrl ?? "off")}</code></dd>
           <dt>zotero-mcp</dt><dd><code>${esc(cfg.zoteroMcpUrl ?? "off")}</code></dd>
           <dt>quote-mcp</dt><dd><code>${esc(cfg.quoteMcpUrl ?? "off")}</code></dd>
+          <dt>Paperless-ngx</dt><dd>${
+            cfg.paperless
+              ? `<code>${esc(cfg.paperless.url)}</code> (${esc(
+                  [cfg.paperless.tag ? `tag: ${cfg.paperless.tag}` : null, cfg.paperless.docType ? `type: ${cfg.paperless.docType}` : null]
+                    .filter(Boolean)
+                    .join(", ") || "unfiltered",
+                )}, ${num(st.paperless.docs_total)} docs${st.paperless.last_poll ? `, polled ${esc(st.paperless.last_poll.slice(0, 19).replace("T", " "))}` : ""})${
+                  st.paperless.error ? ` ${badge(st.paperless.error, "bad")}` : ""
+                }${st.paperless.errors_count > 0 ? ` ${badge(`${st.paperless.errors_count} scan error(s)`, "bad")}` : ""}`
+              : `<code>off</code>`
+          }</dd>
           <dt>Staging collection</dt><dd><code>${esc(cfg.stagingCollection)}</code></dd>
           <dt>Deployed</dt><dd>${deployed ? `<code>${esc(deployed.branch)}</code> @ <code>${esc(String(deployed.commit ?? "").slice(0, 10))}</code> (${esc(deployed.at)})` : "local dev"}</dd>
         </dl>
@@ -301,7 +312,10 @@ function renderHealthPage(stores: Stores, actor: string): string {
 
     <section class="card">
       <h2>Diagnostics</h2>
-      <p>Overall status: ${st.errors === 0 ? badge("ok", "good") : badge(`${st.errors} error(s)`, "bad")} · JSON endpoint: <a href="/health"><code>/health</code></a></p>
+      ${(() => {
+        const totalErrors = st.errors + st.paperless.errors_count + (st.paperless.error ? 1 : 0);
+        return `<p>Overall status: ${totalErrors === 0 ? badge("ok", "good") : badge(`${totalErrors} error(s)`, "bad")} · JSON endpoint: <a href="/health"><code>/health</code></a></p>`;
+      })()}
     </section>`;
 
   return renderAdminPage({ title: "Health", current: "/admin/health", actor }, body);
@@ -363,8 +377,19 @@ export async function handleOpsRoute(
     const form = await readForm(req);
     const force = form.get("force") === "1";
     const summary = await refresh(stores, { trigger: "admin", force });
-    const msg = `Refresh complete in ${summary.ms}ms (indexed ${summary.index.indexed}, ingested ${summary.uploads.ingested}, errors ${summary.index.errors.length}).`;
-    redirect(res, `/admin/sync?notice=${encodeURIComponent(msg)}`);
+    const ingested = summary.uploads.ingested + summary.paperless.ingested;
+    const msg = `Refresh complete in ${summary.ms}ms (indexed ${summary.index.indexed}, ingested ${ingested}, errors ${summary.failed}).`;
+    const firstErr =
+      ("error" in summary.zotero ? summary.zotero.error : undefined) ??
+      summary.uploads.error ??
+      summary.paperless.error ??
+      (summary.uploads.errors[0] ? `upload ${summary.uploads.errors[0].path}: ${summary.uploads.errors[0].error}` : undefined) ??
+      (summary.paperless.errors[0] ? `paperless:${summary.paperless.errors[0].paperless_id}: ${summary.paperless.errors[0].error}` : undefined) ??
+      (summary.index.errors[0] ? `index ${summary.index.errors[0].uuid}: ${summary.index.errors[0].message}` : undefined);
+    const qs = firstErr
+      ? `notice=${encodeURIComponent(msg)}&error=${encodeURIComponent(firstErr)}`
+      : `notice=${encodeURIComponent(msg)}`;
+    redirect(res, `/admin/sync?${qs}`);
     return true;
   }
   if (pathname === "/admin/changes" && method === "GET") {
