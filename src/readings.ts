@@ -22,6 +22,8 @@ import { type EffectiveReading, formatAuthorsDisplay, resolveCsl, resolveEffecti
 import { readStoredFile } from "./files.js";
 import { relabelReading } from "./indexer.js";
 import { paperlessStatus } from "./paperless.js";
+import { syncZoteroMirror } from "./zotero.js";
+import { type CslLocator, citeLocator, locatorText } from "./locators.js";
 import { renderPdfPage } from "./pdf.js";
 
 export class ToolError extends Error {
@@ -180,31 +182,16 @@ export function buildFtsQuery(raw: string): string {
   return parts.join(" ");
 }
 
-function clipSnippet(text: string, query: string, maxLen = 280): string {
-  const flat = text.replace(/\s+/g, " ").trim();
-  if (flat.length <= maxLen) return flat;
-  const terms = query
-    .toLowerCase()
-    .split(/[^a-z0-9]+/i)
-    .filter((w) => w.length >= 3);
-  const lower = flat.toLowerCase();
-  let hit = -1;
-  for (const t of terms) {
-    const pos = lower.indexOf(t);
-    if (pos >= 0 && (hit < 0 || pos < hit)) hit = pos;
-  }
-  if (hit < 0) return `${flat.slice(0, maxLen - 1)}…`;
-  const start = Math.max(0, hit - 80);
-  const end = Math.min(flat.length, start + maxLen);
-  return `${start > 0 ? "…" : ""}${flat.slice(start, end)}${end < flat.length ? "…" : ""}`;
-}
-
 export interface SearchParams {
   query?: string;
+  /** Only this reading: reading:<uuid>, bare UUID, Zotero key, zotero:<library>/<key>, or citekey. */
+  reading?: string;
   title?: string;
   author?: string;
   venue?: string;
   year?: number;
+  year_from?: number;
+  year_to?: number;
   item_type?: string;
   format?: string;
   coverage?: Coverage;
@@ -212,13 +199,27 @@ export interface SearchParams {
   collection?: string;
   zotero_key?: string;
   limit?: number;
+  offset?: number;
+  /** Pass query to SQLite FTS5 unchanged (OR, NOT, NEAR(), prefix*). */
+  advanced?: boolean;
 }
 
-export function searchReadings(stores: Stores, params: SearchParams = {}) {
-  const limit = Math.max(1, Math.min(50, params.limit ?? 15));
-  const active = stores.data.prepare("SELECT * FROM readings WHERE status = 'active' ORDER BY updated_at DESC").all() as ReadingRow[];
+/** How search_readings and the feed name a reading's authors: one display string each. */
+const authorList = (eff: EffectiveReading) => eff.authors.map((a) => formatAuthorsDisplay([a])).filter(Boolean);
 
-  // Resolve collection name/key filter if provided
+/**
+ * Full-text search, as corpus-mcp's search_corpus and papers-mcp's search_papers answer: ranked passages, each
+ * naming its reading and where it is (file_page, page_label for trusted labels only, section, paragraph), with a
+ * snippet whose matches are in «». has_more/next_offset page through them. Without a query, lists the readings
+ * the filters select, newest first, paged the same way.
+ */
+export function searchReadings(stores: Stores, params: SearchParams = {}) {
+  const limit = Math.max(1, Math.min(50, params.limit ?? 10));
+  const offset = Math.max(0, params.offset ?? 0);
+
+  let only: string | null = null;
+  if (params.reading?.trim()) only = resolveReading(stores, params.reading).reading.uuid.toLowerCase();
+
   let collectionKey: string | null = null;
   if (params.collection?.trim()) {
     const q = params.collection.trim();
@@ -228,117 +229,168 @@ export function searchReadings(stores: Stores, params: SearchParams = {}) {
     collectionKey = col?.key ?? q;
   }
 
-  const byUuid = new Map<string, ResolvedReading>();
+  const active = stores.data.prepare("SELECT * FROM readings WHERE status = 'active' ORDER BY updated_at DESC").all() as ReadingRow[];
+  const allowed = new Map<string, ResolvedReading>();
   for (const r of active) {
+    if (only && r.uuid.toLowerCase() !== only) continue;
     const resolved = loadResolved(stores, r);
     const eff = resolved.effective;
     if (params.title && !eff.title.toLowerCase().includes(params.title.toLowerCase())) continue;
     if (params.author && !formatAuthorsDisplay(eff.authors).toLowerCase().includes(params.author.toLowerCase())) continue;
     if (params.venue && !(eff.venue ?? "").toLowerCase().includes(params.venue.toLowerCase())) continue;
     if (params.year !== undefined && eff.year !== params.year) continue;
+    if (params.year_from !== undefined && (eff.year === null || eff.year < params.year_from)) continue;
+    if (params.year_to !== undefined && (eff.year === null || eff.year > params.year_to)) continue;
     if (params.item_type && eff.itemType.toLowerCase() !== params.item_type.toLowerCase()) continue;
     if (params.format && r.format.toLowerCase() !== params.format.toLowerCase()) continue;
     if (params.coverage && r.coverage !== params.coverage) continue;
     if (params.source_kind && r.source_kind !== params.source_kind) continue;
     if (collectionKey && !eff.collections.includes(collectionKey)) continue;
     if (params.zotero_key && !eff.links.some((l) => l.zotero_key.toUpperCase() === params.zotero_key!.toUpperCase())) continue;
-    byUuid.set(r.uuid.toLowerCase(), resolved);
+    allowed.set(r.uuid.toLowerCase(), resolved);
   }
 
-  const summarize = (res: ResolvedReading, matches: {
-    file_page: number;
-    page_label: string | null;
-    section: string | null;
-    para_num: number | null;
-    excerpt: string;
-  }[] = []) => ({
-    key: res.effective.key,
+  const describe = (res: ResolvedReading) => ({
+    reading: res.effective.key,
     citekey: res.effective.citekey,
     citekey_source: res.effective.citekeySource,
     title: res.effective.title,
-    authors: formatAuthorsDisplay(res.effective.authors),
+    authors: authorList(res.effective),
     year: res.effective.year,
     venue: res.effective.venue,
     item_type: res.effective.itemType,
     format: res.reading.format,
     coverage: res.reading.coverage,
     excerpt_range: res.reading.excerpt_range,
-    source_kind: res.reading.source_kind,
-    page_count: res.file?.page_count ?? null,
-    page_kind: res.file?.page_kind ?? (res.reading.format === "pdf" ? "page" : "location"),
-    label_source: res.file?.label_source ?? null,
-    status: res.file?.status ?? "unindexed",
-    zotero_links: res.effective.links.map((l) => ({ library: l.zotero_library, key: l.zotero_key, relation: l.relation })),
-    ...(matches.length ? { matches } : {}),
+    zotero_key: (res.effective.links.find((l) => l.relation === "same") ?? res.effective.links[0])?.zotero_key ?? null,
+  });
+  const paged = <T>(items: T[], more: boolean) => ({
+    results: items,
+    has_more: more,
+    ...(more ? { next_offset: offset + items.length } : {}),
   });
 
   const q = params.query?.trim();
   if (!q) {
-    const items = Array.from(byUuid.values()).slice(0, limit).map((r) => summarize(r));
-    return { total: byUuid.size, returned: items.length, results: items };
+    const list = Array.from(allowed.values());
+    const page = list.slice(offset, offset + limit).map((res) => ({
+      ...describe(res),
+      page_count: res.file?.page_count ?? null,
+      page_kind: res.file?.page_kind ?? (res.reading.format === "pdf" ? "page" : "location"),
+      label_source: res.file?.label_source ?? null,
+      status: res.file?.status ?? "unindexed",
+    }));
+    return paged(page, offset + limit < list.length);
   }
 
-  const fts = buildFtsQuery(q);
-  const grouped = new Map<string, {
-    rank: number;
-    matches: { file_page: number; page_label: string | null; section: string | null; para_num: number | null; excerpt: string }[];
-  }>();
+  const fts = params.advanced ? q : buildFtsQuery(q);
+  if (!fts) return { ...paged([], false), note: "The query has no searchable words." };
 
-  if (fts) {
-    const rows = stores.index.prepare(`
-      SELECT p.reading_uuid, p.page_index, pg.label, pg.section, pg.para_num, pg.text, bm25(passages) AS score
+  let rows: Iterable<{
+    reading_uuid: string;
+    page_index: number;
+    label: string | null;
+    section: string | null;
+    para_num: number | null;
+    snippet: string;
+  }>;
+  try {
+    rows = stores.index.prepare(`
+      SELECT p.reading_uuid, p.page_index, pg.label, pg.section, pg.para_num,
+        snippet(passages, 0, '«', '»', '…', 32) AS snippet
       FROM passages p
       JOIN pages pg ON pg.reading_uuid = p.reading_uuid AND pg.page_index = p.page_index
-      WHERE passages MATCH ?
-      ORDER BY score ASC
-      LIMIT 200
-    `).all(fts) as {
-      reading_uuid: string;
-      page_index: number;
-      label: string | null;
-      section: string | null;
-      para_num: number | null;
-      text: string;
-      score: number;
-    }[];
+      WHERE passages MATCH ?${only ? " AND p.reading_uuid = ?" : ""}
+      ORDER BY bm25(passages) ASC
+    `).iterate(...(only ? [fts, only] : [fts])) as Iterable<never>;
+  } catch (err) {
+    throw new ToolError(`FTS5 refused the query: ${(err as Error).message}`, "bad_query");
+  }
 
+  const results: Record<string, unknown>[] = [];
+  let seen = 0;
+  let more = false;
+  try {
     for (const row of rows) {
-      const id = row.reading_uuid.toLowerCase();
-      const resolved = byUuid.get(id);
-      if (!resolved) continue;
-      let bucket = grouped.get(id);
-      if (!bucket) {
-        bucket = { rank: row.score, matches: [] };
-        grouped.set(id, bucket);
+      const res = allowed.get(row.reading_uuid.toLowerCase());
+      if (!res) continue;
+      if (seen++ < offset) continue;
+      if (results.length === limit) {
+        more = true;
+        break;
       }
-      if (bucket.matches.length < 3) {
-        bucket.matches.push({
-          file_page: row.page_index + 1,
-          page_label: labelToSend(row.label, resolved.file?.label_source ?? null),
-          section: row.section,
-          para_num: row.para_num,
-          excerpt: clipSnippet(row.text, q),
-        });
-      }
+      const labelSource = res.file?.label_source ?? null;
+      results.push({
+        ...describe(res),
+        file_page: row.page_index + 1,
+        page_kind: res.file?.page_kind ?? (res.reading.format === "pdf" ? "page" : "location"),
+        page_label: labelToSend(row.label, labelSource),
+        label_source: labelSource,
+        section: row.section,
+        paragraph: row.para_num,
+        snippet: row.snippet,
+      });
     }
+  } catch (err) {
+    if (params.advanced) throw new ToolError(`FTS5 refused the query: ${(err as Error).message}`, "bad_query");
+    throw err;
   }
 
-  // Also surface metadata-only hits (title/author/venue/citekey) if they didn't hit body text
-  const qLower = q.toLowerCase();
-  for (const [id, res] of byUuid) {
-    if (grouped.has(id)) continue;
-    const hay = `${res.effective.title} ${formatAuthorsDisplay(res.effective.authors)} ${res.effective.venue ?? ""} ${res.effective.citekey}`.toLowerCase();
-    if (hay.includes(qLower)) {
-      grouped.set(id, { rank: 1000, matches: [] });
-    }
+  return {
+    ...paged(results, more),
+    ...(results.length || offset
+      ? {}
+      : { note: `Nothing found in the text of ${allowed.size} reading(s). Titles, authors and venues are filters (title, author, venue), not query words.` }),
+  };
+}
+
+interface Numbering {
+  inferred?: { offset: number; evidence: unknown; suggested_pin: LabelRange } | null;
+  zotero_pages?: string | null;
+  detected?: { tier: 1 | 2; producer: string | null } | null;
+  unpaginated_hint?: boolean;
+  notes?: string[];
+}
+
+/**
+ * Where a reading's page labels come from, as papers-mcp's and corpus-mcp's outlines say it (page_labels): the
+ * source, the first and last labels, inferred numbering with its suggested pin, and what to do about file labels.
+ */
+function pageLabelInfo(stores: Stores, reading: ReadingRow, file: FileRow | null, edges: { first: string | null; last: string | null }) {
+  if (reading.format !== "pdf") {
+    return {
+      source: "unpaginated" as const,
+      first: null,
+      last: null,
+      note: `A reflowable ${reading.format.toUpperCase()} reading has no pages: file_page is a location (one paragraph or heading). Cite it by section, or by paragraph when it has no headings.`,
+    };
   }
-
-  const ordered = Array.from(grouped.entries())
-    .sort((a, b) => a[1].rank - b[1].rank)
-    .slice(0, limit)
-    .map(([id, b]) => summarize(byUuid.get(id)!, b.matches));
-
-  return { total: grouped.size, returned: ordered.length, results: ordered };
+  const source = file?.label_source ?? null;
+  const numbering = file?.numbering ? (JSON.parse(file.numbering) as Numbering) : null;
+  const made = file?.pdf_producer || file?.pdf_creator ? { pdf_producer: file?.pdf_producer ?? null, pdf_creator: file?.pdf_creator ?? null } : {};
+  let unpaginated: string | undefined;
+  if (source === "unpaginated") {
+    const pin = stores.data.prepare("SELECT unpaginated FROM label_pins WHERE reading_uuid = ?").get(reading.uuid) as { unpaginated: number } | undefined;
+    unpaginated = pin?.unpaginated
+      ? "Pinned as unpaginated (pin_page_labels unpaginated: true): the PDF has no printed page numbers, so its pages have no page_label and passages from it are cited by section. pin_page_labels clear: true undoes it."
+      : `Detected as unpaginated: ${numbering?.detected?.producer ?? "a converter"} made it from a reflowable text and no printed page numbers were found, so its pages have no page_label and passages from it are cited by section. If it does print page numbers, check one with render_page and pin them with pin_page_labels.`;
+  }
+  return {
+    source,
+    first: edges.first,
+    last: edges.last,
+    ...made,
+    inferred: numbering?.inferred
+      ? { first_page_printed: String(1 - numbering.inferred.offset), evidence: numbering.inferred.evidence, suggested_pin: numbering.inferred.suggested_pin }
+      : null,
+    zotero_pages: numbering?.zotero_pages ?? null,
+    ...(numbering?.unpaginated_hint ? { unpaginated_hint: true } : {}),
+    ...(numbering?.notes?.length ? { notes: numbering.notes } : {}),
+    ...(source === "file"
+      ? { warning: `page_label is the file position, not a printed number${numbering?.unpaginated_hint ? ", and the PDF may print no page numbers at all" : ""}: check a page with render_page, then pin the numbering with pin_page_labels (ranges of file_page and page_label), or pin_page_labels unpaginated: true if the PDF has no printed page numbers. Until then no page label is sent for it.` }
+      : {}),
+    ...(unpaginated ? { note: unpaginated } : {}),
+  };
 }
 
 export function readingOutline(stores: Stores, ref: string) {
@@ -354,9 +406,17 @@ export function readingOutline(stores: Stores, ref: string) {
     }[];
     for (const p of pageLabels) labelByIdx.set(p.page_index, labelToSend(p.label, labelSource));
   }
+  const edge = (idx: number) =>
+    idx < 0
+      ? null
+      : labelToSend(
+        (stores.index.prepare("SELECT label FROM pages WHERE reading_uuid = ? AND page_index = ?").get(reading.uuid, idx) as { label: string | null } | undefined)?.label ?? null,
+        labelSource,
+      );
+  const firstLast = { first: edge(file?.page_count ? 0 : -1), last: edge((file?.page_count ?? 0) - 1) };
 
   return {
-    key: effective.key,
+    reading: effective.key,
     citekey: effective.citekey,
     citekey_source: effective.citekeySource,
     title: effective.title,
@@ -374,8 +434,11 @@ export function readingOutline(stores: Stores, ref: string) {
     page_count: file?.page_count ?? 0,
     page_kind: file?.page_kind ?? (reading.format === "pdf" ? "page" : "location"),
     label_source: labelSource,
-    numbering: file?.numbering ? JSON.parse(file.numbering) : null,
-    quality: file?.quality ? JSON.parse(file.quality) : null,
+    page_labels: pageLabelInfo(stores, reading, file, {
+      first: firstLast.first,
+      last: firstLast.last,
+    }),
+    text_quality: file?.quality ? JSON.parse(file.quality) : null,
     zotero_links: effective.links.map((l) => ({
       library: l.zotero_library,
       key: l.zotero_key,
@@ -396,13 +459,47 @@ export function readingOutline(stores: Stores, ref: string) {
 
 export interface ReadParams {
   reading: string;
+  file_page?: number;
+  end_file_page?: number;
+  page_label?: string;
+  end_page_label?: string;
+  section?: string;
+  paragraph?: number;
+  end_paragraph?: number;
+  max_chars?: number;
+  /** Former names of file_page / end_file_page, kept for one release. */
   start_page?: number;
   end_page?: number;
-  page_label?: string;
-  section?: string;
-  max_chars?: number;
 }
 
+/** The first file page (0-based) printed with this label; a label printed on several pages is refused. */
+function pageIndexByLabel(stores: Stores, uuid: string, key: string, label: string, labelSource: string | null): number {
+  if (labelSource === "file" || labelSource === "unpaginated") {
+    throw new ToolError(`${key} has no printed page labels (label_source: ${labelSource}); name the place by file_page or section.`, "no_labels");
+  }
+  const rows = stores.index.prepare("SELECT page_index FROM pages WHERE reading_uuid = ? AND lower(label) = lower(?) ORDER BY page_index ASC")
+    .all(uuid, label.trim()) as { page_index: number }[];
+  if (!rows.length) throw new ToolError(`Page label "${label}" not found in ${key} (label_source: ${labelSource ?? "none"}).`, "label_not_found");
+  if (rows.length > 1) {
+    throw new ToolError(`Page label "${label}" is printed on ${rows.length} file pages of ${key} (${rows.map((r) => r.page_index + 1).join(", ")}); name the place by file_page.`, "ambiguous_label");
+  }
+  return rows[0].page_index;
+}
+
+/** The location (0-based page_index) of a reflowable reading's 1-based body paragraph. */
+function pageIndexByParagraph(stores: Stores, uuid: string, key: string, paragraph: number): number {
+  const row = stores.index.prepare("SELECT page_index FROM pages WHERE reading_uuid = ? AND para_num = ?").get(uuid, paragraph) as
+    | { page_index: number }
+    | undefined;
+  if (!row) throw new ToolError(`${key} has no paragraph ${paragraph} (paragraphs are numbered only in reflowable readings).`, "paragraph_not_found");
+  return row.page_index;
+}
+
+/**
+ * Contiguous text, as papers-mcp's read_paper and corpus-mcp's read_book read it: by file_page range, printed
+ * page_label range (PDFs with printed labels), section, or paragraph range (reflowable readings). Stops at
+ * max_chars on a page or paragraph boundary; next_file_page says where to continue.
+ */
 export function readReading(stores: Stores, params: ReadParams) {
   const { reading, effective, file } = resolveReading(stores, params.reading);
   if (!file || (file.status !== "indexed" && file.status !== "no_text")) {
@@ -412,43 +509,46 @@ export function readReading(stores: Stores, params: ReadParams) {
   if (totalPages === 0) {
     throw new ToolError(`Reading ${effective.key} has no extracted pages/locations.`, "empty");
   }
+  const filePage = params.file_page ?? params.start_page;
+  const endFilePage = params.end_file_page ?? params.end_page;
 
-  let startIdx = 0;
-  let endIdx = totalPages - 1;
-
-  if (params.page_label?.trim()) {
-    const target = params.page_label.trim();
-    const matches = stores.index.prepare("SELECT page_index FROM pages WHERE reading_uuid = ? AND lower(label) = lower(?) ORDER BY page_index ASC")
-      .all(reading.uuid, target) as { page_index: number }[];
-    if (!matches.length) {
-      throw new ToolError(`Page label "${target}" not found in ${effective.key} (label_source: ${file.label_source ?? "none"}).`, "label_not_found");
-    }
-    startIdx = matches[0].page_index;
-    endIdx = params.end_page !== undefined ? Math.min(totalPages - 1, Math.max(startIdx, params.end_page - 1)) : matches[matches.length - 1].page_index;
-  } else if (params.section?.trim()) {
+  let startIdx: number;
+  let endIdx: number;
+  if (params.section?.trim()) {
     const q = params.section.trim().toLowerCase();
     const outline = stores.index.prepare("SELECT ord, level, title, path, start_page FROM outline WHERE reading_uuid = ? ORDER BY ord ASC")
       .all(reading.uuid) as { ord: number; level: number; title: string; path: string; start_page: number | null }[];
-    const idx = outline.findIndex((o) => o.path.toLowerCase().includes(q) || o.title.toLowerCase().includes(q));
-    if (idx < 0 || outline[idx].start_page === null) {
-      throw new ToolError(`Section "${params.section}" not found in ${effective.key}.`, "section_not_found");
+    const idx = outline.findIndex((o) => o.path.toLowerCase() === q || o.title.toLowerCase() === q);
+    const at = idx >= 0 ? idx : outline.findIndex((o) => o.path.toLowerCase().includes(q) || o.title.toLowerCase().includes(q));
+    if (at < 0 || outline[at].start_page === null) {
+      throw new ToolError(`Section "${params.section}" not found in ${effective.key}; get_reading_outline lists them.`, "section_not_found");
     }
-    startIdx = outline[idx].start_page!;
-    const level = outline[idx].level;
-    const next = outline.slice(idx + 1).find((o) => o.level <= level && o.start_page !== null && o.start_page! > startIdx);
+    startIdx = outline[at].start_page!;
+    const level = outline[at].level;
+    const next = outline.slice(at + 1).find((o) => o.level <= level && o.start_page !== null && o.start_page! > startIdx);
     endIdx = next ? next.start_page! - 1 : totalPages - 1;
+  } else if (params.paragraph !== undefined) {
+    startIdx = pageIndexByParagraph(stores, reading.uuid, effective.key, params.paragraph);
+    endIdx = params.end_paragraph !== undefined ? pageIndexByParagraph(stores, reading.uuid, effective.key, params.end_paragraph) : startIdx;
+  } else if (params.page_label?.trim()) {
+    startIdx = pageIndexByLabel(stores, reading.uuid, effective.key, params.page_label, file.label_source);
+    endIdx = params.end_page_label?.trim()
+      ? pageIndexByLabel(stores, reading.uuid, effective.key, params.end_page_label, file.label_source)
+      : endFilePage !== undefined ? endFilePage - 1 : startIdx;
   } else {
-    const startPage = params.start_page ?? 1;
-    if (startPage < 1 || startPage > totalPages) {
-      throw new ToolError(`start_page ${startPage} is out of range (1..${totalPages}) for ${effective.key}.`, "out_of_range");
+    const first = filePage ?? 1;
+    if (first < 1 || first > totalPages) {
+      throw new ToolError(`file_page ${first} is outside 1–${totalPages} for ${effective.key}.`, "out_of_range");
     }
-    startIdx = startPage - 1;
-    if (params.end_page !== undefined) {
-      endIdx = Math.min(totalPages - 1, Math.max(startIdx, params.end_page - 1));
-    }
+    startIdx = first - 1;
+    endIdx = endFilePage !== undefined ? endFilePage - 1 : totalPages - 1;
   }
+  if (endIdx < startIdx) {
+    throw new ToolError(`The range ends (file_page ${endIdx + 1}) before it starts (file_page ${startIdx + 1}).`, "out_of_range");
+  }
+  endIdx = Math.min(endIdx, totalPages - 1);
 
-  const maxChars = Math.max(500, Math.min(40_000, params.max_chars ?? 16_000));
+  const maxChars = Math.max(500, Math.min(40_000, params.max_chars ?? 12_000));
   const rows = stores.index.prepare(`
     SELECT page_index, label, section, para_num, text
     FROM pages
@@ -456,29 +556,26 @@ export function readReading(stores: Stores, params: ReadParams) {
     ORDER BY page_index ASC
   `).all(reading.uuid, startIdx, endIdx) as Pick<PageRow, "page_index" | "label" | "section" | "para_num" | "text">[];
 
-  const pages: { file_page: number; page_label: string | null; section: string | null; para_num: number | null; text: string }[] = [];
+  const pages: { file_page: number; page_label: string | null; section: string | null; paragraph: number | null; text: string }[] = [];
   let chars = 0;
-  let truncated = false;
+  let stoppedAt: number | null = null;
   for (const r of rows) {
     if (pages.length > 0 && chars + r.text.length > maxChars) {
-      truncated = true;
+      stoppedAt = r.page_index + 1;
       break;
     }
     pages.push({
       file_page: r.page_index + 1,
       page_label: labelToSend(r.label, file.label_source),
       section: r.section,
-      para_num: r.para_num,
+      paragraph: r.para_num,
       text: r.text,
     });
     chars += r.text.length;
   }
 
-  const lastFilePage = pages.length ? pages[pages.length - 1].file_page : startIdx + 1;
-  const nextPage = lastFilePage < totalPages ? lastFilePage + 1 : null;
-
   return {
-    key: effective.key,
+    reading: effective.key,
     citekey: effective.citekey,
     citekey_source: effective.citekeySource,
     title: effective.title,
@@ -486,15 +583,16 @@ export function readReading(stores: Stores, params: ReadParams) {
     page_kind: file.page_kind,
     page_count: totalPages,
     label_source: file.label_source,
-    truncated,
-    next_page: nextPage,
+    ...(file.status === "no_text" ? { note: "This PDF has (almost) no text layer: it is a scan. render_page shows its pages." } : {}),
+    truncated: stoppedAt !== null,
+    next_file_page: stoppedAt,
     pages,
   };
 }
 
 export async function renderReadingPage(
   stores: Stores,
-  params: { reading: string; file_page?: number; page_label?: string; dpi?: number },
+  params: { reading: string; file_page?: number; page_label?: string; scale?: number; dpi?: number },
 ) {
   const { reading, effective, file } = resolveReading(stores, params.reading);
   if (reading.format !== "pdf") {
@@ -518,95 +616,166 @@ export async function renderReadingPage(
     pageIndex = fp - 1;
   }
 
-  const dpi = Math.max(72, Math.min(300, params.dpi ?? 150));
-  const rendered = await renderPdfPage(bytes, pageIndex + 1, dpi / 72);
+  // scale as papers-mcp and corpus-mcp take it (1 = 72 dpi); dpi, the former name, still works for one release.
+  const scale = Math.max(1, Math.min(300 / 72, params.scale ?? (params.dpi !== undefined ? params.dpi / 72 : 1.5)));
+  const rendered = await renderPdfPage(bytes, pageIndex + 1, scale);
   const pageRow = stores.index.prepare("SELECT label FROM pages WHERE reading_uuid = ? AND page_index = ?").get(reading.uuid, pageIndex) as
     | { label: string | null }
     | undefined;
 
   return {
-    key: effective.key,
+    reading: effective.key,
     citekey: effective.citekey,
     title: effective.title,
     file_page: pageIndex + 1,
     page_label: labelToSend(pageRow?.label ?? null, file?.label_source ?? null),
     label_source: file?.label_source ?? null,
-    dpi,
+    scale,
     width: rendered.width,
     height: rendered.height,
     pngBase64: rendered.png,
   };
 }
 
-export async function citePassage(
-  stores: Stores,
-  params: { reading: string; quote: string; file_page?: number; page_label?: string; ligatures?: boolean },
-) {
+export interface CiteParams {
+  reading: string;
+  file_page?: number;
+  end_file_page?: number;
+  page_label?: string;
+  end_page_label?: string;
+  section?: string;
+  paragraph?: number;
+  end_paragraph?: number;
+  /** Instead of a position: the passage's words, found in the reading (near file_page/page_label when given). */
+  quote?: string;
+  ligatures?: boolean;
+}
+
+/**
+ * A reading's citation, as papers-mcp's and corpus-mcp's cite_passage give it: the CSL JSON item (csl, id = the
+ * citekey), a CSL locator for the place, the position, and warnings. The place is named by file_page or
+ * page_label range, section, paragraph range, or by the passage's words (quote). The locator follows quote-mcp's
+ * ladder: a trusted printed page; else the section path's chapter or section; else the paragraph; else null. A
+ * file position is never cited as a page (labelToSend).
+ */
+export async function citePassage(stores: Stores, params: CiteParams) {
   const { reading, effective, file } = resolveReading(stores, params.reading);
   if (!file || file.status !== "indexed") {
     throw new ToolError(`Reading ${effective.key} is not indexed (status: ${file?.status ?? "unindexed"}).`, "not_indexed");
   }
-  const needle = params.quote.trim();
-  if (!needle) throw new ToolError("quote text is required.", "invalid_quote");
+  const labelSource = file.label_source;
+  const warnings: string[] = [];
+  const pageRow = stores.index.prepare("SELECT page_index, label, section, para_num FROM pages WHERE reading_uuid = ? AND page_index = ?");
+  type Place = { page_index: number; label: string | null; section: string | null; para_num: number | null };
+  const at = (idx: number): Place => {
+    const row = pageRow.get(reading.uuid, idx) as Place | undefined;
+    if (!row) throw new ToolError(`file_page ${idx + 1} is outside 1–${file.page_count ?? 0} for ${effective.key}.`, "out_of_range");
+    return row;
+  };
 
-  const allPages = stores.index.prepare(
-    "SELECT page_index, label, section, para_num, separator_before, text FROM pages WHERE reading_uuid = ? ORDER BY page_index ASC",
-  ).all(reading.uuid) as Pick<PageRow, "page_index" | "label" | "section" | "para_num" | "separator_before" | "text">[];
+  let startIdx: number | null = null;
+  let endIdx: number | null = null;
+  let anchor: Record<string, unknown> | null = null;
+  let sectionOnly: string | null = null;
 
-  const toMatchPage = (p: (typeof allPages)[number]): MatchPage => ({
-    page_index: p.page_index,
-    label: p.label,
-    section_path: p.section,
-    text: p.text,
-    separator_before: p.separator_before,
-  });
-
-  const ligatures = params.ligatures ?? true;
-  let anchor = null;
-
-  // Try hinted page window first if given
-  let hintIdx: number | null = null;
-  if (params.file_page !== undefined) hintIdx = params.file_page - 1;
-  else if (params.page_label?.trim()) {
-    const found = allPages.find((p) => (p.label ?? "").toLowerCase() === params.page_label!.trim().toLowerCase());
-    if (found) hintIdx = found.page_index;
+  if (params.quote?.trim()) {
+    const needle = params.quote.trim();
+    const allPages = stores.index.prepare(
+      "SELECT page_index, label, section, para_num, separator_before, text FROM pages WHERE reading_uuid = ? ORDER BY page_index ASC",
+    ).all(reading.uuid) as Pick<PageRow, "page_index" | "label" | "section" | "para_num" | "separator_before" | "text">[];
+    const toMatchPage = (p: (typeof allPages)[number]): MatchPage => ({
+      page_index: p.page_index,
+      label: p.label,
+      section_path: p.section,
+      text: p.text,
+      separator_before: p.separator_before,
+    });
+    const ligatures = params.ligatures ?? true;
+    let hintIdx: number | null = null;
+    if (params.file_page !== undefined) hintIdx = params.file_page - 1;
+    else if (params.page_label?.trim()) {
+      const found = allPages.find((p) => (p.label ?? "").toLowerCase() === params.page_label!.trim().toLowerCase());
+      if (found) hintIdx = found.page_index;
+    }
+    let hit = hintIdx !== null
+      ? locate(allPages.filter((p) => p.page_index >= hintIdx! - 2 && p.page_index <= hintIdx! + 2).map(toMatchPage), needle, { ligatures })
+      : null;
+    if (!hit) hit = locate(allPages.map(toMatchPage), needle, { ligatures });
+    if (!hit) throw new ToolError(`Quote not found in ${effective.key}. Check the exact wording with read_reading.`, "quote_not_found");
+    startIdx = hit.start_page;
+    endIdx = hit.end_page;
+    anchor = {
+      file_page: hit.start_page + 1,
+      start_offset: hit.start_offset,
+      end_file_page: hit.end_page + 1,
+      end_offset: hit.end_offset,
+      prefix: hit.prefix,
+      suffix: hit.suffix,
+      text: hit.text,
+      ...(hit.reading ? { reading: hit.reading, restored: hit.restored } : {}),
+    };
+  } else if (params.paragraph !== undefined) {
+    startIdx = pageIndexByParagraph(stores, reading.uuid, effective.key, params.paragraph);
+    endIdx = params.end_paragraph !== undefined ? pageIndexByParagraph(stores, reading.uuid, effective.key, params.end_paragraph) : startIdx;
+  } else if (params.page_label?.trim()) {
+    startIdx = pageIndexByLabel(stores, reading.uuid, effective.key, params.page_label, labelSource);
+    endIdx = params.end_page_label?.trim() ? pageIndexByLabel(stores, reading.uuid, effective.key, params.end_page_label, labelSource) : startIdx;
+  } else if (params.file_page !== undefined) {
+    startIdx = params.file_page - 1;
+    endIdx = params.end_file_page !== undefined ? params.end_file_page - 1 : startIdx;
+  } else if (params.section?.trim()) {
+    const q = params.section.trim().toLowerCase();
+    const row = stores.index.prepare("SELECT path, start_page FROM outline WHERE reading_uuid = ? AND (lower(path) = ? OR lower(title) = ?) ORDER BY ord LIMIT 1")
+      .get(reading.uuid, q, q) as { path: string; start_page: number | null } | undefined;
+    if (!row) throw new ToolError(`Section "${params.section}" not found in ${effective.key}; get_reading_outline lists them.`, "section_not_found");
+    sectionOnly = row.path;
+  }
+  if (startIdx !== null && endIdx !== null && endIdx < startIdx) {
+    throw new ToolError(`The range ends (file_page ${endIdx + 1}) before it starts (file_page ${startIdx + 1}).`, "out_of_range");
   }
 
-  if (hintIdx !== null) {
-    const windowPages = allPages.filter((p) => p.page_index >= hintIdx! - 2 && p.page_index <= hintIdx! + 2).map(toMatchPage);
-    anchor = locate(windowPages, needle, { ligatures });
+  let locator: CslLocator | null = null;
+  let position: Record<string, unknown> | null = null;
+  if (startIdx !== null) {
+    const a = at(startIdx);
+    const b = at(endIdx ?? startIdx);
+    const pageLabel = labelToSend(a.label, labelSource);
+    const endPageLabel = labelToSend(b.label, labelSource);
+    locator = citeLocator({ pageLabel, endPageLabel, section: a.section, paragraph: a.para_num });
+    position = {
+      file_page: a.page_index + 1,
+      end_file_page: b.page_index + 1,
+      page_label: pageLabel,
+      end_page_label: endPageLabel,
+      label_source: labelSource,
+      section: a.section,
+      paragraph: a.para_num,
+      end_paragraph: b.para_num,
+      coverage: reading.coverage,
+      excerpt_range: reading.excerpt_range,
+    };
+    if (reading.format === "pdf" && !pageLabel) {
+      if (labelSource === "unpaginated") warnings.push("The PDF is unpaginated (get_reading_outline says whether pinned or detected): it has no printed page numbers, so it is cited by section.");
+      else if (labelSource === "file") warnings.push("The PDF's page labels are only file positions, so no page is cited. Check a page with render_page, then pin the printed numbering with pin_page_labels, or pin_page_labels unpaginated: true if it has no printed page numbers; until then it is cited by section.");
+      else warnings.push("The page has no label, so no page is cited.");
+    }
+    if (labelSource === "inferred" && pageLabel) warnings.push("The printed page was read from the folios; render_page shows the page if the citation needs checking.");
+  } else if (sectionOnly !== null) {
+    locator = citeLocator({ pageLabel: null, endPageLabel: null, section: sectionOnly, paragraph: null });
+    position = { section: sectionOnly, label_source: labelSource, coverage: reading.coverage, excerpt_range: reading.excerpt_range };
   }
-  if (!anchor) {
-    anchor = locate(allPages.map(toMatchPage), needle, { ligatures });
-  }
-  if (!anchor) {
-    throw new ToolError(`Quote not found in ${effective.key}. Check the exact wording with read_reading.`, "quote_not_found");
-  }
-
-  const startRow = allPages.find((p) => p.page_index === anchor!.start_page)!;
-  const endRow = allPages.find((p) => p.page_index === anchor!.end_page)!;
-
-  // Suite invariant: never send file_page as page_label when label_source is "file" or "unpaginated".
-  const pageLabel = labelToSend(startRow.label, file.label_source);
-  const endPageLabel = labelToSend(endRow.label, file.label_source);
-
-  let locatorHint: string;
-  if (pageLabel) {
-    locatorHint = endPageLabel && endPageLabel !== pageLabel ? `pp. ${pageLabel}–${endPageLabel}` : `p. ${pageLabel}`;
-  } else if (startRow.section && startRow.para_num !== null) {
-    locatorHint = `§ ${startRow.section}, ¶ ${startRow.para_num}`;
-  } else if (startRow.section) {
-    locatorHint = `§ ${startRow.section}`;
-  } else if (startRow.para_num !== null) {
-    locatorHint = `¶ ${startRow.para_num}`;
-  } else {
-    locatorHint = "(unpaginated — cite without page number, or pin_page_labels if the PDF has printed folios)";
+  if (!locator && position) warnings.push("This place has no printed page, section or paragraph number, so the citation has no locator.");
+  if (reading.coverage === "excerpt") {
+    warnings.push(`This reading is an excerpt${reading.excerpt_range ? ` (${reading.excerpt_range})` : ""} of a larger work; the locator is within that work only if its printed pages are pinned.`);
   }
 
   const { csl, source: cslSource } = await resolveCsl(effective, stores.config.holdingsUrl, stores.fetchFn);
+  if (effective.citekeySource === "proposed") {
+    warnings.push(`The citekey "${effective.citekey}" is only proposed: the reading isn't filed in Zotero. File it (file_reading, or zotero_add_item then pin_citekey) before the citekey is relied on.`);
+  }
 
   return {
-    key: effective.key,
+    reading: effective.key,
     citekey: effective.citekey,
     citekey_source: effective.citekeySource,
     title: effective.title,
@@ -614,22 +783,11 @@ export async function citePassage(
     page_kind: file.page_kind,
     csl_source: cslSource,
     csl,
-    locator_hint: locatorHint,
-    anchor: {
-      start_page: anchor.start_page + 1,
-      start_offset: anchor.start_offset,
-      end_page: anchor.end_page + 1,
-      end_offset: anchor.end_offset,
-      page_label: pageLabel,
-      end_page_label: endPageLabel,
-      label_source: file.label_source,
-      section: startRow.section,
-      para_num: startRow.para_num,
-      prefix: anchor.prefix,
-      suffix: anchor.suffix,
-      text: anchor.text,
-      ...(anchor.reading ? { reading: anchor.reading, restored: anchor.restored } : {}),
-    },
+    locator,
+    locator_text: locatorText(locator),
+    position,
+    ...(anchor ? { anchor } : {}),
+    ...(warnings.length ? { warnings } : {}),
   };
 }
 
@@ -779,15 +937,125 @@ export function pinCitekey(
     relabelReading(stores.data, stores.index, reading.uuid);
   }
 
-  const updated = resolveReading(stores, reading.uuid);
+  return pinCitekeyView(stores, reading.uuid);
+}
+
+/** A reading's citekey and Zotero links, as pin_citekey answers. */
+function pinCitekeyView(stores: Stores, ref: string) {
+  const updated = resolveReading(stores, ref);
   return {
-    key: updated.effective.key,
+    reading: updated.effective.key,
     citekey: updated.effective.citekey,
     citekey_source: updated.effective.citekeySource,
     coverage: updated.reading.coverage,
     excerpt_range: updated.reading.excerpt_range,
     zotero_links: updated.effective.links.map((l) => ({ library: l.zotero_library, key: l.zotero_key, relation: l.relation })),
   };
+}
+
+export type FilingState = "matched" | "citekey_differs" | "not_matched" | "not_checked";
+
+/**
+ * Asks holdings-mcp to refresh its Zotero mirror, then syncs ours from it, within a deadline: so a reading filed a
+ * moment ago (zotero_add_item) is in the mirror when its match is checked. Returns what went wrong, if anything;
+ * null when this server doesn't mirror Zotero.
+ */
+async function refreshForFiling(stores: Stores, deadlineMs = 45_000): Promise<{ notes: string[]; pending: boolean } | null> {
+  const api = stores.config.zotero.apiBase;
+  if (!api || api.toLowerCase() === "off") return null;
+  const fetchFn = stores.fetchFn ?? fetch;
+  const notes: string[] = [];
+  const work = (async () => {
+    if (stores.config.holdingsUrl) {
+      try {
+        const res = await fetchFn(new URL("/api/refresh", stores.config.holdingsUrl), { method: "POST", signal: AbortSignal.timeout(30_000) });
+        await res.body?.cancel();
+        if (!res.ok) notes.push(`holdings-mcp answered ${res.status} to the refresh`);
+      } catch (err) {
+        notes.push(`holdings-mcp didn't answer the refresh (${(err as Error).message})`);
+      }
+    }
+    try {
+      await syncZoteroMirror(stores.data, stores.index, {
+        apiBase: api,
+        library: stores.config.zotero.library,
+        apiKey: stores.config.zotero.apiKey,
+        fetchFn: stores.fetchFn,
+      });
+    } catch (err) {
+      notes.push(`the Zotero mirror sync failed (${(err as Error).message})`);
+    }
+    return false;
+  })();
+  let timer: NodeJS.Timeout | undefined;
+  const late = new Promise<boolean>((resolve) => { timer = setTimeout(() => resolve(true), deadlineMs); });
+  try {
+    const pending = await Promise.race([work, late]);
+    return { notes, pending };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * Where a reading stands in Zotero after a pin, as corpus-mcp's pin_citekey answers: the linked item, and
+ * zotero_state matched (linked, in the mirror, and for a `same` link carrying the reading's citekey),
+ * citekey_differs, not_matched, or not_checked, with zotero_note saying why when it isn't matched.
+ */
+export function filingState(stores: Stores, ref: string, refresh: { notes: string[]; pending: boolean } | null) {
+  if (!refresh) {
+    return { zotero: null, zotero_state: "not_checked" as FilingState, zotero_note: "This server doesn't mirror Zotero (READINGS_ZOTERO_API is off), so the match wasn't checked." };
+  }
+  const { reading, effective } = resolveReading(stores, ref);
+  const trouble = refresh.pending
+    ? "The refresh from Zotero is taking longer than expected and carries on in the background; the pin is saved, and pinning again re-checks."
+    : refresh.notes.length ? `${refresh.notes.join("; ")}; the pin is saved, and pinning again re-checks.` : "";
+  const link = effective.links.find((l) => l.relation === "same") ?? effective.links.find((l) => l.relation === "excerpt_of") ?? null;
+  if (!link) {
+    const byKey = stores.index.prepare("SELECT key FROM zotero_items WHERE citekey = ? COLLATE NOCASE AND trashed = 0 ORDER BY key").pluck().all(effective.citekey) as string[];
+    const why = byKey.length
+      ? `Zotero item ${byKey.join(", ")} has the citekey "${effective.citekey}" but isn't linked to this reading: pin_citekey with zotero_key, or add "Reading-ID: reading:${reading.uuid}" to its Extra.`
+      : `No Zotero item is linked to this reading or carries "Reading-ID: reading:${reading.uuid}" in Extra: pass the new item's zotero_key.`;
+    return { zotero: null, zotero_state: "not_matched" as FilingState, zotero_note: [why, trouble].filter(Boolean).join(" ") };
+  }
+  const item = link.item && !link.item.trashed ? link.item : null;
+  const zotero = {
+    library: link.zotero_library,
+    key: link.zotero_key,
+    citekey: item?.citekey ?? null,
+    relation: link.relation,
+    matched_by: item?.reading_uuid?.toLowerCase() === reading.uuid.toLowerCase() ? "reading_id" : "pinned",
+  };
+  if (!item) {
+    const why = link.item?.trashed
+      ? `Zotero item ${link.zotero_key} is in Zotero's trash.`
+      : `Zotero item ${link.zotero_key} isn't in the mirror yet (holdings-mcp refreshes every few minutes).`;
+    return { zotero, zotero_state: "not_matched" as FilingState, zotero_note: [why, trouble].filter(Boolean).join(" ") };
+  }
+  if (link.relation === "same" && item.citekey?.toLowerCase() !== effective.citekey.toLowerCase()) {
+    const why = item.citekey
+      ? `Zotero item ${item.key} is this reading, but its citekey is "${item.citekey}", not "${effective.citekey}". Pin "${item.citekey}", or change the key in Zotero (zotero_update_item citation_key).`
+      : `Zotero item ${item.key} is this reading but has no citekey: set its citation_key to "${effective.citekey}" (zotero_update_item), then pin again.`;
+    return { zotero, zotero_state: "citekey_differs" as FilingState, zotero_note: why };
+  }
+  const notes: string[] = [];
+  if (zotero.matched_by !== "reading_id" && link.relation === "same") {
+    notes.push(`Add "Reading-ID: reading:${reading.uuid}" to the item's Extra so the link survives a rebuild of readings-mcp's data.`);
+  }
+  return { zotero, zotero_state: "matched" as FilingState, zotero_note: notes.length ? notes.join(" ") : null };
+}
+
+/**
+ * pin_citekey as the commit point of filing a reading: records the pin and link (pinCitekey), then, when a citekey
+ * or Zotero item was given, refreshes the Zotero mirror through holdings-mcp and answers with the match. A failed
+ * or slow refresh never undoes the pin.
+ */
+export async function commitPin(stores: Stores, params: Parameters<typeof pinCitekey>[1], deadlineMs?: number) {
+  const pinned = pinCitekey(stores, params);
+  if (params.clear || params.unlink_zotero_key || !(params.citekey?.trim() || params.zotero_key?.trim())) return pinned;
+  const refresh = await refreshForFiling(stores, deadlineMs);
+  const after = pinCitekeyView(stores, pinned.reading);
+  return { ...after, ...filingState(stores, pinned.reading, refresh) };
 }
 
 export function readingsStatus(stores: Stores) {
@@ -849,7 +1117,7 @@ export function readingsFeed(stores: Stores) {
       reading_uuid: r.uuid,
       former_uuids: (aliases.all(r.uuid) as { old_uuid: string }[]).map((a) => a.old_uuid),
       title: effective.title,
-      authors: effective.authors.map((a) => formatAuthorsDisplay([a])).filter(Boolean),
+      authors: authorList(effective),
       year: effective.year,
       date: effective.date,
       venue: effective.venue,

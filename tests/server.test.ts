@@ -134,10 +134,14 @@ Public libraries welcome everyone without requiring a purchase.
       expect(citeRes.status).toBe(200);
       const citeJson = (await citeRes.json()) as { result: { content: { text: string }[]; isError?: boolean } };
       expect(citeJson.result.isError).toBeFalsy();
-      const parsed = JSON.parse(citeJson.result.content[0].text) as { anchor: { page_label: string | null; para_num: number; section: string } };
-      expect(parsed.anchor.page_label).toBeNull();
-      expect(parsed.anchor.section).toBe("Social Infrastructure");
-      expect(parsed.anchor.para_num).toBe(1);
+      const parsed = JSON.parse(citeJson.result.content[0].text) as {
+        position: { page_label: string | null; paragraph: number; section: string };
+        locator: { label: string; locator: string } | null;
+      };
+      expect(parsed.position.page_label).toBeNull();
+      expect(parsed.position.section).toBe("Social Infrastructure");
+      expect(parsed.position.paragraph).toBe(1);
+      expect(parsed.locator).toEqual({ label: "section", locator: "Social Infrastructure" });
     } finally {
       await srv.close();
       env.cleanup();

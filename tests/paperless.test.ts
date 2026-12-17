@@ -269,7 +269,7 @@ describe("Stage 4: Paperless-ngx scan intake & shelf-book excerpt workflow", () 
       const hits = searchReadings(env.stores, { query: "catoptric reflectors" });
       expect(hits.results).toHaveLength(1);
       expect(hits.results[0].title).toBe("Signal Towers Chapter 4");
-      const doc101Uuid = hits.results[0].key.replace(/^reading:/, "");
+      const doc101Uuid = (hits.results[0].reading as string).replace(/^reading:/, "");
       const doc101 = resolveReading(env.stores, doc101Uuid);
       expect(doc101.reading.source_kind).toBe("paperless");
       expect(doc101.reading.source_ref).toBe("paperless:101");
@@ -484,9 +484,9 @@ describe("Stage 4: Paperless-ngx scan intake & shelf-book excerpt workflow", () 
         reading: scanUuid,
         quote: "Bell Rock masonry withstood winter gales",
       });
-      expect(cited.anchor.page_label).toBe("83");
-      expect(cited.anchor.label_source).toBe("pinned");
-      expect(cited.locator_hint).toBe("p. 83");
+      expect(cited.position?.page_label).toBe("83");
+      expect(cited.position?.label_source).toBe("pinned");
+      expect(cited.locator_text).toBe("p. 83");
 
       // Review flag cleared and reading no longer sits in unlinked Paperless scans
       const wlAfter = intakeWorklist(env.stores, { source_kind: "paperless" });

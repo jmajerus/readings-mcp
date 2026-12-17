@@ -451,7 +451,7 @@ export async function handleIntakeRoute(
         unpaginated,
         actor,
       });
-      const parts = [`Saved ${result.reading.key} as shelf-book excerpt`];
+      const parts = [`Saved ${result.reading.reading} as shelf-book excerpt`];
       if (zoteroKey) parts.push(`linked to ${zoteroKey.toUpperCase()}`);
       if (result.labels) parts.push(`labels: ${result.labels.label_source}`);
       redirect(res, `/admin/intake?notice=${encodeURIComponent(parts.join(" · ") + ".")}`);

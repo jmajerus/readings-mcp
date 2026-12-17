@@ -37,10 +37,10 @@ This adds a row to `holdings-mcp`'s ownership table:
 | **Name** | `readings-mcp`. Portal server id: `readings` (so portal-prefixed tools are `readings_search_readings`, etc., matching `papers-mcp` → `papers` and `corpus-mcp` → `corpus`). |
 | **Canonical files** | Owned by `readings-mcp` in `READINGS_FILES` (`/var/lib/readings-mcp/files` on the LXC or a mounted NAS dataset). Originals are archived untouched by SHA-256 (`files/ab/<sha256>.<ext>`), deduplicated on ingest. Never pushed to Zotero WebDAV. |
 | **Two-DB split** | Mirrors `papers-mcp` and `corpus-mcp`: `data.db` (`READINGS_DATA_DB`, backed up nightly) holds canonical reading records, overrides, Zotero links, pinned citekeys, `label_pins`, intake queue, and quote anchors; `index.db` (`READINGS_DB`, 100% rebuildable from `files/` + `data.db` + `holdings-mcp`'s `/zotero` mirror) holds the Zotero mirror slice, extracted pages/locations, outlines, FTS5 passages, scan caches, and refresh logs. |
-| **Identity** | Every ingested reading receives a UUID v4 (`reading:<uuid>`) and is immediately searchable, readable, and quotable. Filing in Zotero is optional at ingest. When filed or linked, Zotero holds only the bibliographic record (`attach_mode: "none"`) with `Reading-ID: <uuid>` in `Extra`, and `holdings-mcp` folds `reading:<uuid>` into `zotero:<library>/<key>` via `former_keys`. |
+| **Identity** | Every ingested reading receives a UUID v4 (`reading:<uuid>`) and is immediately searchable, readable, and quotable. Filing in Zotero is optional at ingest. When filed or linked, Zotero holds only the bibliographic record (`attach_mode: "none"`) with `Reading-ID: reading:<uuid>` in `Extra`, and `holdings-mcp` folds `reading:<uuid>` into `zotero:<library>/<key>` via `former_keys`. |
 | **Shelf-book excerpts** | A reading may be a full short work (`coverage: "full"`) or a partial excerpt (`coverage: "excerpt"`, with `excerpt_range` such as `"chap. 4, pp. 82–115"`). Excerpts can link either to a standalone `bookSection` Zotero item or directly to a parent `book` item, allowing `holdings-mcp` to surface partial searchable text alongside shelf quotes without claiming the whole book is indexed. Multiple excerpts can link to one parent `book`. |
 | **Never published** | Most readings are under copyright. `readings-mcp` never exposes text, page images, or archived files publicly. Everything answers on the LAN and through Cloudflare Access (`ACCESS_TEAM_DOMAIN`), using `papers-mcp`'s `http-access.ts` gate. Tests use synthetic fixtures. |
-| **Writes to Zotero** | None directly. `readings-mcp` holds no Zotero credentials. `file_reading` prepares `zotero-mcp` calls (`zotero_add_item` with `source_type: "csl_json"` and `attach_mode: "none"`, `zotero_batch_update` for `Reading-ID: <uuid>`, `zotero_update_item` for a minted `citation_key`) for an agent to execute after owner approval, or executes them via `zotero-mcp`'s LAN MCP endpoint (`http://zotero-mcp.localdomain:8000/mcp`) when the owner clicks "File in Zotero" on `/admin/intake` (mirroring `papers-mcp/src/zoteroMcp.ts`). |
+| **Writes to Zotero** | None directly. `readings-mcp` holds no Zotero credentials. `file_reading` prepares `zotero-mcp` calls (`zotero_add_item` with `source_type: "csl_json"` and `attach_mode: "none"`, `zotero_batch_update` for `Reading-ID: reading:<uuid>`, `zotero_update_item` for a minted `citation_key`) for an agent to execute after owner approval, or executes them via `zotero-mcp`'s LAN MCP endpoint (`http://zotero-mcp.localdomain:8000/mcp`) when the owner clicks "File in Zotero" on `/admin/intake` (mirroring `papers-mcp/src/zoteroMcp.ts`). |
 | **Shared packages** | Reuses `@jmajerus/pdf-text` (`v1.3.0`), `@jmajerus/reader` (`v1.2.0`), and `@jmajerus/citekey` (`v1.1.0`) from `corpus-mcp` GitHub release tarballs — never copying PDF extraction, label inference, matching, or Reader code. |
 | **Locators & `label_source`** | Honors the unified `LabelSource` enum (`pinned \| pdf \| inferred \| zotero_pages \| file \| unpaginated`) from `quote-mcp/docs/dev-briefs/unpaginated-locators.md`. PDFs run `@jmajerus/pdf-text`'s `decideLabels(..., { autoUnpaginated: true })`. HTML, SingleFile, Markdown, EPUB, and DOCX always get `label_source: "unpaginated"`, `page_label: null`, and structural/paragraph locators (`sec.`, `para.`). |
 | **Runtime & stack** | TypeScript on Node 22, `better-sqlite3`, `@modelcontextprotocol/sdk`, `zod`, `jose`, `vitest`, `tsx`, `PolyForm-Noncommercial-1.0.0`. Streamable HTTP (`/mcp`, stateless JSON) + stdio CLI. Systemd service on its own LXC (`readings-mcp.localdomain`, port 8000) with nightly online backup (`readings-backup.timer`) and release-directory rollback deploy (`tools/deploy.mjs`). |
@@ -133,7 +133,7 @@ CREATE TABLE IF NOT EXISTS reading_aliases (
 CREATE INDEX IF NOT EXISTS reading_aliases_uuid ON reading_aliases (uuid);
 
 -- Explicit Zotero links (manual link or confirmed filing). Also matched automatically via
--- "Reading-ID: <uuid>" in Zotero Extra during sync; explicit links handle shelf-book parent links
+-- "Reading-ID: reading:<uuid>" (or a bare <uuid>) in Zotero Extra during sync; explicit links handle shelf-book parent links
 -- (where a parent `book` item may have multiple excerpts, so Extra cannot hold just one Reading-ID).
 CREATE TABLE IF NOT EXISTS zotero_links (
   reading_uuid TEXT NOT NULL COLLATE NOCASE,
@@ -268,7 +268,7 @@ CREATE TABLE IF NOT EXISTS zotero_items (
   url TEXT,
   pages TEXT,
   citekey TEXT COLLATE NOCASE,
-  reading_uuid TEXT COLLATE NOCASE,              -- Parsed from "Reading-ID: <uuid>" in Extra
+  reading_uuid TEXT COLLATE NOCASE,              -- Parsed from "Reading-ID: reading:<uuid>" (or bare <uuid>) in Extra
   replaces TEXT NOT NULL DEFAULT '[]',           -- JSON keys from dc:replaces (merged Zotero items)
   trashed INTEGER NOT NULL DEFAULT 0,
   data TEXT NOT NULL                             -- Raw Zotero item JSON
@@ -414,7 +414,7 @@ All three intake paths land in the same canonical place: the original bytes arch
 - When the owner chooses to file a reading in Zotero:
   - **Standalone work (`coverage: "full"` or standalone `bookSection`)**: prepares:
     1. `zotero_add_item` with `source_type: "csl_json"`, inline CSL JSON built from the reading's metadata (`type`: `article-magazine`, `article-newspaper`, `post-weblog`, `webpage`, `chapter`, `document`, etc.), `collections: [stagingCollection]` (`Readings MCP/Staging`), `create_missing_collections: true`, `if_exists: "file"`, `attach_mode: "none"` (no WebDAV attachment).
-    2. `zotero_batch_update` with `set_keys: { "Reading-ID": "<uuid>" }` on the returned item key.
+    2. `zotero_batch_update` with `set_keys: { "Reading-ID": "reading:<uuid>" }` on the returned item key.
     3. `zotero_update_item` with `fields: { citation_key: "<key>" }` (`when: "added"`), using the pinned citekey or a newly minted unique key from `@jmajerus/citekey` (`author-year-word`).
   - **Shelf-book excerpt linked to an existing `book` item**: no new Zotero item is created — instead `link_zotero` (or `/admin/readings/<uuid>`) records `(reading_uuid, library, parent_book_key, 'excerpt_of')` in `zotero_links`, `coverage = 'excerpt'`, and `excerpt_range`.
   - Executed either by an agent after owner approval or by the owner clicking "File in Zotero" on `/admin/intake` (via `zoteroMcp.ts` over LAN `http://zotero-mcp.localdomain:8000/mcp`).
@@ -425,30 +425,32 @@ All three intake paths land in the same canonical place: the original bytes arch
 
 All tools accept a reading by `reading:<uuid>`, bare UUID, Zotero item key (`ABCD1234` or `zotero:<library>/<key>`), or citekey (with or without `@`). When a parent `book` Zotero key has multiple excerpts, tools either accept `reading` to disambiguate or list the excerpts cleanly.
 
+Stage 5 harmonized these tools with `papers-mcp` and `corpus-mcp` (the owner's harmonization note in the Stage 5 brief: prefer the suite's established conventions to this plan's first draft). Shapes below are as built.
+
 ### `authoring` portal (`core`)
 
 | Tool | Read-only | Summary |
 |---|---|---|
-| `search_readings` | Yes | Full-text FTS5 search across indexed readings. Filters: `reading`, `author`, `venue`, `item_type`, `format`, `coverage` (`full` \| `excerpt`), `year_from`, `year_to`, `limit`, `advanced`. Ligature-tolerant matching (`damagedSpellings`). Returns ranked snippets with `reading` (`reading:<uuid>`), `zotero_key`, `citekey`, `title`, `authors`, `year`, `venue`, `coverage`, `excerpt_range`, `file_page`, `page_label`, `label_source`, `section`, `paragraph`, `snippet`. |
-| `get_reading_outline` | Yes | Metadata (effective Zotero + local overrides), `coverage`/`excerpt_range`, format, `page_count`, `page_kind`, outline with `file_page`/`page_label`, `page_labels` block (`source`, `inferred`, `unpaginated_hint`, warnings/notes, matching `papers-mcp`/`corpus-mcp`), and PDF `text_quality`. |
-| `read_reading` | Yes | Contiguous text by `file_page`/`end_file_page`, `page_label`/`end_page_label` (PDFs), `section`, or `paragraph`/`end_paragraph` (unpaginated), bounded by `max_chars` (default 12,000) with continuation pointer and per-page/block headers. |
-| `cite_passage` | Yes | CSL JSON item (from `holdings-mcp` `/api/bibliography` when filed in Zotero, or synthesized locally with pinned/proposed citekey when unfiled) + honest CSL locator: printed `page` only for trusted `label_source`; `chapter` / `section` / `paragraph` for unpaginated works; `null` + clear warning for `file` PDFs (never citing `file_page` as `p. N`). Includes `position` (`file_page`, `page_label`, `label_source`, `section`, `paragraph`, `coverage`, `excerpt_range`) and `warnings`. |
+| `search_readings` | Yes | Full-text FTS5 search, answering as `search_corpus` / `search_papers` do: ranked passages, each with `reading` (`reading:<uuid>`), `citekey`, `title`, `authors`, `year`, `venue`, `coverage`, `excerpt_range`, `zotero_key`, `file_page`, `page_kind`, `page_label` (trusted printed labels only), `label_source`, `section`, `paragraph`, and `snippet` (matches in «»). `has_more` / `next_offset` page through results (`offset`). Filters: `reading` (search inside one reading), `title`, `author`, `venue`, `year` / `year_from` / `year_to`, `item_type`, `format`, `coverage`, `source_kind`, `collection`, `zotero_key`; `advanced` passes the query to FTS5 unchanged. Without `query`, lists the readings the filters select. |
+| `get_reading_outline` | Yes | Metadata (effective Zotero + local overrides), `coverage`/`excerpt_range`, format, `page_count`, `page_kind`, outline with `file_page`/`page_label`, `page_labels` block (`source`, `first`, `last`, `inferred` with `suggested_pin`, `zotero_pages`, `unpaginated_hint`, `notes`, `warning`/`note`, matching `papers-mcp`/`corpus-mcp`), and PDF `text_quality`. |
+| `read_reading` | Yes | Contiguous text by `file_page`/`end_file_page`, `page_label`/`end_page_label` (PDFs with printed labels), `section`, or `paragraph`/`end_paragraph` (reflowable formats), bounded by `max_chars` (default 12,000); `next_file_page` says where to continue. Each block names `file_page`, `page_label`, `section`, `paragraph`. (`start_page`/`end_page` accepted for one release.) |
+| `cite_passage` | Yes | As `papers-mcp`'s `cite_passage`: CSL JSON item (`csl`; from `holdings-mcp` `/api/bibliography` when filed, else synthesized locally with the proposed citekey), a CSL `locator`, `locator_text`, `position` (`file_page`, `end_file_page`, `page_label`, `end_page_label`, `label_source`, `section`, `paragraph`, `end_paragraph`, `coverage`, `excerpt_range`), and `warnings`. The place is named by `file_page`/`page_label` range, `section`, `paragraph` range, or `quote` (whose `anchor` is also returned). The locator follows `quote-mcp`'s ladder (`unpaginated-locators.md` §2, `structuralLocator` copied into `src/locators.ts`): a trusted printed page (`{ label: "page" }`); else the section path's chapter or section; else the paragraph; else `null`. A file position is never cited as a page. |
+| `pin_citekey` | No | Moved from `authoring-ext` (harmonized with `corpus-mcp`, whose `pin_citekey` is core: the last step of filing an unfiled work from the base portal). Pins or clears a citekey, links/unlinks a Zotero item (`zotero_key`, `relation: "same" \| "excerpt_of"`), sets `coverage`/`excerpt_range`; when a citekey or item is given, refreshes the Zotero mirror through `holdings-mcp` and answers like `corpus-mcp`: `zotero` (`{ library, key, citekey, relation, matched_by }`), `zotero_state` (`matched` \| `citekey_differs` \| `not_matched` \| `not_checked`), `zotero_note`. |
 
 ### `authoring` portal (`reading`)
 
 | Tool | Read-only | Summary |
 |---|---|---|
-| `render_page` | Yes | Renders one page of a PDF reading as PNG (`scale` default 1.5) via MuPDF worker thread. Returns a clear `ToolError` on non-PDF formats (`html`, `md`, `epub`, `docx`). |
+| `render_page` | Yes | Renders one page of a PDF reading as PNG (`scale` default 1.5, as `papers-mcp`/`corpus-mcp`; `dpi` accepted for one release) via MuPDF worker thread. Returns a clear `ToolError` on non-PDF formats (`html`, `md`, `epub`, `docx`). |
 
 ### `authoring-ext` portal
 
 | Tool | Group | Summary |
 |---|---|---|
 | `pin_page_labels` | `curation` | Pins printed numbering (`file_page` + `page_label`, or `ranges`), marks `unpaginated: true`, or `clear: true` on PDF readings (refused on natively unpaginated formats). Recomputes `pages.label` and runs `reanchorAnchors()` immediately. |
-| `pin_citekey` | `curation` | Pins or clears a citekey for a reading, and/or links/unlinks a reading to a Zotero item (`zotero_key`, `relation: "same" \| "excerpt_of"`, `coverage`, `excerpt_range`). Mirrors `corpus-mcp`'s `pin_citekey` + Zotero linking in one concise curation tool. |
 | `capture_url` | `intake` | Fetches a web URL (SSRF-safe), archives raw HTML in `files/`, extracts Readability + OpenGraph/JSON-LD metadata, indexes immediately, and returns the new `reading:<uuid>` (or existing reading if already captured). |
 | `intake_worklist` | `intake` | Unified queue across all intake paths: unfiled readings, `upload-reading` folder status, Paperless-ngx pending scans, URL capture failures, and readings needing metadata review or Zotero filing. |
-| `file_reading` | `intake` | Prepares `zotero-mcp` calls (`zotero_add_item` CSL JSON + `attach_mode: "none"`, `Reading-ID: <uuid>`, minted citekey) for one or a batch of readings (or `skip: true`). Never writes to Zotero directly; returns calls for agent/owner approval. |
+| `file_reading` | `intake` | Prepares `zotero-mcp` calls (`zotero_add_item` CSL JSON + `attach_mode: "none"`, `Reading-ID: reading:<uuid>`, minted citekey) for one or a batch of readings (or `skip: true`). Never writes to Zotero directly; returns calls for agent/owner approval. |
 | `refresh` | `intake` | Triggers an immediate refresh (Zotero mirror sync, upload-reading scan, Paperless-ngx poll, pending extractions, `reanchorAnchors()`) and returns `status`. |
 | `status` | `ops` | Reading counts (by format, item type, coverage, Zotero link status), extraction states (`indexed`, `no_text`, `missing`, `failed`) with problem list, `page_labels` distribution, Zotero/Paperless/upload sync timestamps and errors, and intake queue counts. |
 
@@ -646,7 +648,7 @@ Stored in `/etc/readings-mcp/env` (mode `0640`, group `readings`) in production,
 - **URL capture (`src/capture.ts`)**: SSRF-safe fetcher (private IP block, redirect validation, size/timeout caps), OpenGraph / JSON-LD / Readability metadata extraction, raw HTML archival in `files/`, immediate indexing, duplicate URL detection, and `capture_url` MCP tool.
 - **Zotero filing (`src/filing.ts`, `src/zoteroMcp.ts`, `src/citekeys.ts`)**:
   - `intake_worklist` across all queues (unfiled readings, uploads, URL captures, metadata-review items).
-  - `file_reading` preparing `zotero_add_item` (`source_type: "csl_json"`, `attach_mode: "none"`), `zotero_batch_update` (`Reading-ID: <uuid>`), and `zotero_update_item` (minted citekey via `@jmajerus/citekey` + `citekey_reservations`).
+  - `file_reading` preparing `zotero_add_item` (`source_type: "csl_json"`, `attach_mode: "none"`), `zotero_batch_update` (`Reading-ID: reading:<uuid>`), and `zotero_update_item` (minted citekey via `@jmajerus/citekey` + `citekey_reservations`).
   - Shelf-book excerpt linking (`coverage: "excerpt"`, `excerpt_range`, `relation: "excerpt_of"`).
   - `/admin/intake` page with URL capture form, drag-and-drop file upload, worklist table, and button-click "File in Zotero" through `zotero-mcp`'s LAN MCP endpoint (`prepared` → `sending` → `sent`/`stalled` state machine).
 
