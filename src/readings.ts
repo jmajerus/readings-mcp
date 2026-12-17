@@ -794,7 +794,12 @@ export function readingsStatus(stores: Stores) {
   const byFormat = stores.data.prepare("SELECT format, COUNT(*) AS n FROM readings WHERE status = 'active' GROUP BY format").all() as { format: string; n: number }[];
   const byStatus = stores.index.prepare("SELECT status, COUNT(*) AS n FROM files GROUP BY status").all() as { status: string; n: number }[];
   const byLabelSource = stores.index.prepare("SELECT COALESCE(label_source, 'none') AS source, COUNT(*) AS n FROM files GROUP BY source").all() as { source: string; n: number }[];
-  const linkedCount = Number(stores.data.prepare("SELECT COUNT(DISTINCT reading_uuid) FROM zotero_links").pluck().get());
+  const linkedCount = Number(
+    stores.data
+      .prepare("SELECT COUNT(DISTINCT zl.reading_uuid) FROM zotero_links zl JOIN readings r ON r.uuid = zl.reading_uuid WHERE r.status = 'active'")
+      .pluck()
+      .get(),
+  );
   const zoteroItems = Number(stores.index.prepare("SELECT COUNT(*) FROM zotero_items WHERE trashed = 0").pluck().get());
   const zoteroVersion = Number(getMeta(stores.index, `zotero_version:${stores.config.zotero.library}`) ?? "0") || 0;
   const failures = stores.index.prepare("SELECT reading_uuid, format, status, error FROM files WHERE status IN ('failed', 'missing') ORDER BY checked_at DESC LIMIT 20").all() as {
