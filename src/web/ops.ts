@@ -314,7 +314,11 @@ function renderHealthPage(stores: Stores, actor: string): string {
       <h2>Diagnostics</h2>
       ${(() => {
         const totalErrors = st.errors + st.paperless.errors_count + (st.paperless.error ? 1 : 0);
-        return `<p>Overall status: ${totalErrors === 0 ? badge("ok", "good") : badge(`${totalErrors} error(s)`, "bad")} · JSON endpoint: <a href="/health"><code>/health</code></a></p>`;
+        const anchors = stores.data.prepare("SELECT status, COUNT(*) AS n FROM anchors GROUP BY status").all() as { status: string; n: number }[];
+        const verified = anchors.find((a) => a.status === "verified")?.n ?? 0;
+        const orphaned = anchors.find((a) => a.status === "orphaned")?.n ?? 0;
+        return `<p>Overall status: ${totalErrors === 0 ? badge("ok", "good") : badge(`${totalErrors} error(s)`, "bad")} · JSON endpoint: <a href="/health"><code>/health</code></a></p>
+        <p>Quote anchors: ${num(verified)} found${orphaned ? ` · ${badge(`${num(orphaned)} orphaned`, "bad")}` : ""} · <a href="/admin/quotes">Quotes</a>${cfg.quoteMcpUrl ? "" : ` · ${badge("quote-mcp off", "warn")}`}</p>`;
       })()}
     </section>`;
 
@@ -341,7 +345,9 @@ function renderAboutPage(actor: string): string {
       <dl class="entry">
         <dt>MCP (Streamable HTTP)</dt><dd><code>POST /mcp</code> (12 tools)</dd>
         <dt>Holdings feed (LAN)</dt><dd><code>GET /api/holdings/readings</code> (strong ETag)</dd>
-        <dt>CSL JSON (LAN)</dt><dd><code>GET /api/csl?key=&lt;ref&gt;</code></dd>
+        <dt>CSL JSON (LAN)</dt><dd><code>GET /api/csl?reading=&lt;ref&gt;</code></dd>
+        <dt>quote-mcp (LAN)</dt><dd><code>GET /api/readings/items</code> (strong ETag), <code>POST /api/verify</code>, <code>POST /api/anchors</code>, <code>DELETE /api/anchors/&lt;quote_id&gt;</code>, <code>GET /api/anchors/changes?since=N</code></dd>
+        <dt>Reader quotes</dt><dd><code>POST /admin/readings/&lt;uuid&gt;/quotes</code> (save a selection) and <code>/quotes/&lt;id&gt;</code> (move its ends), through quote-mcp's <code>/api/readings/quotes</code>; <a href="/admin/quotes">Quotes</a> lists the anchored ones</dd>
         <dt>Refresh trigger (LAN)</dt><dd><code>POST /api/refresh</code></dd>
         <dt>Health</dt><dd><code>GET /health</code></dd>
       </dl>

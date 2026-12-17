@@ -3,6 +3,7 @@ import http, { type IncomingMessage, type ServerResponse } from "node:http";
 import { dirname, join } from "node:path";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
+import { anchorChanges, deleteAnchor, itemsFeed, storeAnchor, verifyPassage, type ApiAnswer } from "./anchors.js";
 import { AccessError, authorizeRequest, requestAccessConfig, type RequestAccessConfig } from "./http-access.js";
 import { SERVER_VERSION, createMcpServer } from "./mcp.js";
 import { type Stores, ToolError, cslAnswer, readingsFeed, readingsStatus } from "./readings.js";
@@ -10,6 +11,7 @@ import { refresh } from "./refresh.js";
 import { handleIntakeRoute } from "./web/intake.js";
 import { FAVICON } from "./web/layout.js";
 import { handleOpsRoute } from "./web/ops.js";
+import { handleQuotesRoute } from "./web/quotes.js";
 import { handleReadingsRoute } from "./web/readings.js";
 
 const LAN_HOSTS = ["readings-mcp.localdomain", "readings-mcp"];
@@ -68,12 +70,23 @@ export function createHttpServer(
       if (pathname === "/health" && method === "GET") {
         const st = readingsStatus(stores);
         const filesCount = Number(stores.index.prepare("SELECT COUNT(*) FROM files").pluck().get());
+        // dependencies (authoring-ops-mcp docs/health-contract.md): the last refresh's view of what this server reads from.
+        const lastLog = (stores.index.prepare("SELECT log FROM refresh_runs ORDER BY id DESC LIMIT 1").pluck().get() as string | undefined) ?? "";
+        const zoteroOn = stores.config.zotero.apiBase && stores.config.zotero.apiBase.toLowerCase() !== "off";
+        const dependencies = [
+          ...(zoteroOn ? [{ name: "zotero", ok: !/^zotero: error/m.test(lastLog) }] : []),
+          ...(stores.config.paperless ? [{ name: "paperless", ok: !st.paperless.error }] : []),
+        ];
+        const anchorCounts = stores.data.prepare("SELECT status, COUNT(*) AS n FROM anchors GROUP BY status").all() as { status: string; n: number }[];
         return sendJson(res, 200, {
           ok: true,
+          service: "readings-mcp",
           version: SERVER_VERSION,
           readings: st.readings,
           files: filesCount,
+          anchors: Object.fromEntries(anchorCounts.map((a) => [a.status, a.n])),
           errors: st.errors,
+          dependencies,
           deployed: readDeployedInfo(stores.config.dataDbPath),
         });
       }
@@ -91,6 +104,7 @@ export function createHttpServer(
         if (await handleIntakeRoute(req, res, url, stores, actor)) return;
         if (await handleReadingsRoute(req, res, url, stores, actor)) return;
         if (await handleOpsRoute(req, res, url, stores, actor)) return;
+        if (await handleQuotesRoute(req, res, url, stores, actor)) return;
       }
 
       // Suite LAN-only APIs: return 404 when accessed via Cloudflare Access tunnel.
@@ -111,8 +125,8 @@ export function createHttpServer(
         }
 
         if (pathname === "/api/csl" && method === "GET") {
-          const key = url.searchParams.get("key")?.trim();
-          if (!key) return sendJson(res, 400, { error: "Missing ?key= parameter." });
+          const key = (url.searchParams.get("reading") ?? url.searchParams.get("key"))?.trim();
+          if (!key) return sendJson(res, 400, { error: "Missing ?reading= parameter." });
           try {
             const answer = await cslAnswer(stores, key);
             return sendJson(res, 200, answer);
@@ -122,6 +136,47 @@ export function createHttpServer(
             }
             throw err;
           }
+        }
+
+        // quote-mcp's API (src/anchors.ts): the readings with text, verify, and the anchors it keeps here.
+        if (pathname === "/api/readings/items" && method === "GET") {
+          const feed = itemsFeed(stores);
+          const inm = req.headers["if-none-match"];
+          if (typeof inm === "string" && inm.split(",").map((s) => s.trim()).includes(feed.etag)) {
+            res.writeHead(304, { etag: feed.etag, "cache-control": "no-cache" });
+            res.end();
+            return;
+          }
+          return sendJson(res, 200, feed.body, { etag: feed.etag, "cache-control": "no-cache" });
+        }
+        const answer = (a: ApiAnswer) => {
+          if (a.status === 204) {
+            res.writeHead(204);
+            res.end();
+            return;
+          }
+          sendJson(res, a.status, a.body ?? {});
+        };
+        const jsonBody = async () => {
+          try {
+            return { ok: true as const, body: await readJsonBody(req) };
+          } catch (err) {
+            if (err instanceof AccessError) throw err;
+            return { ok: false as const };
+          }
+        };
+        if (pathname === "/api/verify" && method === "POST") {
+          const b = await jsonBody();
+          return b.ok ? answer(verifyPassage(stores, b.body)) : sendJson(res, 400, { error: "The body isn't JSON." });
+        }
+        if (pathname === "/api/anchors" && method === "POST") {
+          const b = await jsonBody();
+          return b.ok ? answer(storeAnchor(stores, b.body)) : sendJson(res, 400, { error: "The body isn't JSON." });
+        }
+        const anchorPath = /^\/api\/anchors\/(\d+)$/.exec(pathname);
+        if (anchorPath && method === "DELETE") return answer(deleteAnchor(stores, Number(anchorPath[1])));
+        if (pathname === "/api/anchors/changes" && method === "GET") {
+          return answer(anchorChanges(stores, url.searchParams.get("since")));
         }
 
         if (pathname === "/api/refresh" && method === "POST") {

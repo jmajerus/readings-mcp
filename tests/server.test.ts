@@ -55,11 +55,14 @@ Public libraries welcome everyone without requiring a purchase.
       expect(feed1.status).toBe(200);
       const etag = feed1.headers.get("etag");
       expect(etag).toMatch(/^"[a-f0-9]{32}"$/);
-      const feedBody = (await feed1.json()) as { version: number; readings: { key: string; citekey: string; indexed: boolean }[] };
+      const feedBody = (await feed1.json()) as { version: number; readings: { reading_uuid: string; former_uuids: string[]; has_text: boolean; zotero: unknown; authors: unknown[] }[] };
       expect(feedBody.version).toBe(1);
       expect(feedBody.readings).toHaveLength(1);
-      expect(feedBody.readings[0].key).toBe(ing.key);
-      expect(feedBody.readings[0].indexed).toBe(true);
+      expect(`reading:${feedBody.readings[0].reading_uuid}`).toBe(ing.key);
+      expect(feedBody.readings[0].has_text).toBe(true);
+      expect(feedBody.readings[0].former_uuids).toEqual([]);
+      expect(feedBody.readings[0].zotero).toBeNull();
+      expect(feedBody.readings[0].authors.every((a) => typeof a === "string")).toBe(true);
 
       const feed304 = await fetch(`${srv.baseUrl}/api/holdings/readings`, { headers: { "if-none-match": etag! } });
       expect(feed304.status).toBe(304);
@@ -70,6 +73,9 @@ Public libraries welcome everyone without requiring a purchase.
       const cslBody = (await cslRes.json()) as { key: string; item: { title: string; note: string } };
       expect(cslBody.item.title).toBe("Public Libraries and Quiet Spaces");
       expect(cslBody.item.note).toContain(ing.key);
+
+      const cslByReading = await fetch(`${srv.baseUrl}/api/csl?reading=${encodeURIComponent(ing.key)}`);
+      expect(cslByReading.status).toBe(200);
 
       const csl404 = await fetch(`${srv.baseUrl}/api/csl?key=nonexistent`);
       expect(csl404.status).toBe(404);
@@ -128,10 +134,14 @@ Public libraries welcome everyone without requiring a purchase.
       expect(citeRes.status).toBe(200);
       const citeJson = (await citeRes.json()) as { result: { content: { text: string }[]; isError?: boolean } };
       expect(citeJson.result.isError).toBeFalsy();
-      const parsed = JSON.parse(citeJson.result.content[0].text) as { anchor: { page_label: string | null; para_num: number; section: string } };
-      expect(parsed.anchor.page_label).toBeNull();
-      expect(parsed.anchor.section).toBe("Social Infrastructure");
-      expect(parsed.anchor.para_num).toBe(1);
+      const parsed = JSON.parse(citeJson.result.content[0].text) as {
+        position: { page_label: string | null; paragraph: number; section: string };
+        locator: { label: string; locator: string } | null;
+      };
+      expect(parsed.position.page_label).toBeNull();
+      expect(parsed.position.section).toBe("Social Infrastructure");
+      expect(parsed.position.paragraph).toBe(1);
+      expect(parsed.locator).toEqual({ label: "section", locator: "Social Infrastructure" });
     } finally {
       await srv.close();
       env.cleanup();

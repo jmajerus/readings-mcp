@@ -134,9 +134,10 @@ describe("Stage 2: SSRF-safe URL capture", () => {
         reading: cap.key,
         quote: "keeping the raw HTML snapshot guarantees the words never drift away",
       });
-      expect(cited.anchor.page_label).toBeNull();
-      expect(cited.anchor.section).toContain("The Second Movement");
-      expect(cited.anchor.para_num).toBe(2);
+      expect(cited.position?.page_label).toBeNull();
+      expect(cited.position?.section).toContain("The Second Movement");
+      expect(cited.position?.paragraph).toBe(2);
+      expect(cited.locator?.label).toBe("section");
 
       const dup = await captureUrl(env.stores, { url: "https://example.org/craftsmanship", resolver: publicResolver });
       expect(dup.deduplicated).toBe(true);

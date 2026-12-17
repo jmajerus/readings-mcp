@@ -342,6 +342,7 @@ CREATE TABLE IF NOT EXISTS anchors (
   label_source TEXT,
   section TEXT,
   para_num INTEGER,
+  end_para_num INTEGER,
   prefix TEXT NOT NULL,
   suffix TEXT NOT NULL,
   text TEXT NOT NULL,
@@ -377,7 +378,8 @@ CREATE INDEX IF NOT EXISTS changes_at ON changes (at);
 
 const ADDED: Record<string, [table: string, column: string, type: string][]> = {
   index: [],
-  data: [],
+  // Stage 5: the paragraph a quote ends in, so quote-mcp can cite "para. 4–5" and keep following the anchor.
+  data: [["anchors", "end_para_num", "INTEGER"]],
 };
 
 function open(path: string, schema: string, version: number, added: [string, string, string][] = []): DB {
