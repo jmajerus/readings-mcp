@@ -121,7 +121,7 @@ export function createMcpServer(stores: Stores, options: { actor?: string | null
     "render_page",
     {
       description:
-        "One page of a PDF reading as a PNG image: to read a figure, table or scan, or to check the number printed on a page before pin_page_labels. Not for reflowable formats (HTML, Markdown, EPUB, DOCX), which have no pages; read_reading reads them.",
+        "One page of a PDF reading as a PNG image: to read a figure, table or scan, or to check the number printed on a page before pinning the numbering with pin_page_labels (in another portal). Not for reflowable formats (HTML, Markdown, EPUB, DOCX), which have no pages; read_reading reads them.",
       inputSchema: {
         reading: z.string().describe("A reading: reading:<uuid> (as search_readings and holdings-mcp's find_work give it), a bare UUID, a Zotero item key or zotero:<library>/<key>, or a citekey."),
         file_page: z.number().int().min(1).optional().describe("The 1-based file page (default 1)."),

@@ -125,6 +125,7 @@ Keepers trimmed wicks every four hours through winter storms.
         ranges: [{ file_page: 1, page_label: "82" }],
         actor: "test",
       });
+      expect(pinned.reading).toBe(ing1.key);
       expect(pinned.label_source).toBe("pinned");
       expect(pinned.sample).toEqual([
         { file_page: 1, page_label: "82" },
