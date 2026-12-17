@@ -83,7 +83,16 @@ function looksLikeFilenameStub(title: string, reading: ReadingRow): boolean {
 function backfillMetadata(
   data: Database.Database,
   reading: ReadingRow,
-  extracted: { title?: string; authors?: StoredAuthor[]; date?: string | null; year?: number | null; venue?: string | null; url?: string | null; itemType?: string },
+  extracted: {
+    title?: string;
+    authors?: StoredAuthor[];
+    date?: string | null;
+    year?: number | null;
+    venue?: string | null;
+    url?: string | null;
+    pagesRange?: string | null;
+    itemType?: string;
+  },
 ): void {
   const updates: string[] = [];
   const params: unknown[] = [];
@@ -112,6 +121,10 @@ function backfillMetadata(
   if (!reading.url && extracted.url) {
     updates.push("url = ?");
     params.push(extracted.url);
+  }
+  if (!reading.pages_range && extracted.pagesRange) {
+    updates.push("pages_range = ?");
+    params.push(extracted.pagesRange);
   }
   if ((reading.item_type === "document" || reading.item_type === "webpage") && extracted.itemType && extracted.itemType !== "document") {
     updates.push("item_type = ?");

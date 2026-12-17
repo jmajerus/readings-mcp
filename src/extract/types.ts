@@ -26,6 +26,7 @@ export interface ExtractedMetadata {
   year?: number | null;
   venue?: string | null;
   url?: string | null;
+  pagesRange?: string | null;
   itemType?: string;
 }
 
