@@ -372,23 +372,26 @@ Linen thread holds signatures square under repeated opening.
         const html = await page.text();
         expect(html).toContain("readings-mcp · Intake");
         expect(html).toContain("Capture web URL");
-        const csrfMatch = /name="_csrf"\s+value="([a-f0-9]{64})"/i.exec(html);
-        expect(csrfMatch).not.toBeNull();
-        const csrf = csrfMatch![1];
 
-        // POST without CSRF token is rejected with 403
-        const noCsrf = await fetch(`${baseUrl}/admin/intake/upload`, {
+        // POST lacking Sec-Fetch-Site / same-origin Origin (or with cross-site header) is rejected with 403
+        const noOrigin = await fetch(`${baseUrl}/admin/intake/upload`, {
           method: "POST",
           headers: { "x-filename": encodeURIComponent("blocked.md"), "content-type": "text/markdown" },
-          body: "# Blocked\n\nShould not upload without CSRF.",
+          body: "# Blocked\n\nMissing origin headers.",
         });
-        expect(noCsrf.status).toBe(403);
+        expect(noOrigin.status).toBe(403);
+        const crossSite = await fetch(`${baseUrl}/admin/intake/upload`, {
+          method: "POST",
+          headers: { "x-filename": encodeURIComponent("blocked.md"), "sec-fetch-site": "cross-site", "content-type": "text/markdown" },
+          body: "# Blocked\n\nCross-site post.",
+        });
+        expect(crossSite.status).toBe(403);
 
         const up1 = await fetch(`${baseUrl}/admin/intake/upload`, {
           method: "POST",
           headers: {
             "x-filename": encodeURIComponent("browser-drop.md"),
-            "x-csrf-token": csrf,
+            "sec-fetch-site": "same-origin",
             "content-type": "text/markdown",
           },
           body: "# Dropped from Browser\n\nA freshly uploaded note.",
@@ -404,7 +407,7 @@ Linen thread holds signatures square under repeated opening.
           method: "POST",
           headers: {
             "x-filename": encodeURIComponent("browser-drop.md"),
-            "x-csrf-token": csrf,
+            origin: baseUrl,
             "content-type": "text/markdown",
           },
           body: "# Second Drop\n\nDifferent bytes with the same filename.",
@@ -414,12 +417,9 @@ Linen thread holds signatures square under repeated opening.
         expect(up2Json.path).toBe("browser-drop (2).md");
         expect(up2Json.title).toBe("Second Drop");
 
-        // Streaming multipart/form-data upload fallback (no JS) with `_csrf` field preceding file part
+        // Streaming multipart/form-data upload fallback (no JS)
         const boundary = "----ReadingsTestBoundary7MA4YWxkTrZu0gW";
         const multipartBody =
-          `--${boundary}\r\n` +
-          `Content-Disposition: form-data; name="_csrf"\r\n\r\n` +
-          `${csrf}\r\n` +
           `--${boundary}\r\n` +
           `Content-Disposition: form-data; name="file"; filename="form-note.md"\r\n` +
           `Content-Type: text/markdown\r\n\r\n` +
@@ -428,7 +428,10 @@ Linen thread holds signatures square under repeated opening.
         const upMp = await fetch(`${baseUrl}/admin/intake/upload`, {
           method: "POST",
           redirect: "manual",
-          headers: { "content-type": `multipart/form-data; boundary=${boundary}` },
+          headers: {
+            origin: baseUrl,
+            "content-type": `multipart/form-data; boundary=${boundary}`,
+          },
           body: multipartBody,
         });
         expect(upMp.status).toBe(303);
