@@ -1,6 +1,6 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { labelToSend } from "@jmajerus/pdf-text";
-import { type ReaderPagesResponse, readerParts, readerRange } from "@jmajerus/reader";
+import { type ReaderAdjustRequest, type ReaderPagesResponse, readerParts, readerRange } from "@jmajerus/reader";
 import { releaseCitekey } from "../citekeys.js";
 import { formatAuthorsDisplay, resolveEffectiveReading } from "../csl.js";
 import {
@@ -21,6 +21,7 @@ import {
   pinPageLabels,
   resolveReading,
 } from "../readings.js";
+import { QuoteMcpError, adjustReaderQuote, readerQuotes, saveReaderQuote } from "../quoteMcp.js";
 import { preparedCalls, sendState } from "../zoteroMcp.js";
 import {
   badge,
@@ -37,14 +38,20 @@ import {
 } from "./layout.js";
 
 /**
- * Admin library browser, reading detail + inline metadata/Zotero/label editor, and shared
- * @jmajerus/reader web reader (Stage 3; read-only until Stage 5 wires quote-mcp highlights).
+ * Admin library browser, reading detail + inline metadata/Zotero/label editor, and the shared @jmajerus/reader
+ * web reader, with quote-mcp's quotes as highlights (Stage 5, src/quoteMcp.ts):
+ *   POST /admin/readings/<uuid>/quotes        saves a selection to quote-mcp
+ *   POST /admin/readings/<uuid>/quotes/<id>   moves a quote's ends to where its highlight's handles were dragged
+ * A highlight opens the quote in quote-mcp's admin (/admin/quotes/<id> redirects there), to edit or delete.
  */
 
 const READER = readerParts({
   path: "^/admin/readings/([^/]+)/read$",
   pagesUrl: "/admin/readings/{id}/pages",
   backUrl: "/admin/readings/{id}",
+  saveUrl: "/admin/readings/{id}/quotes",
+  adjustUrl: "/admin/readings/{id}/quotes/{quote}",
+  quoteUrl: "/admin/quotes/{quote}",
 });
 const READER_CSP = cspWithScript(READER.script);
 
@@ -430,7 +437,7 @@ function renderReadingDetail(stores: Stores, uuid: string, url: URL, actor: stri
   }, body);
 }
 
-function buildReaderPages(stores: Stores, uuid: string, params: URLSearchParams): ReaderPagesResponse | null {
+async function buildReaderPages(stores: Stores, uuid: string, params: URLSearchParams): Promise<ReaderPagesResponse | null> {
   let resolved;
   try {
     resolved = resolveReading(stores, uuid);
@@ -477,11 +484,87 @@ function buildReaderPages(stores: Stores, uuid: string, params: URLSearchParams)
       text: p.text,
       ...(p.separator_before !== null ? { separator_before: p.separator_before } : {}),
     })),
-    quotes: [],
+    ...(await quotesFor(stores, r.uuid, start - 1, end - 1)),
     citekey: eff.citekey,
     format: r.format,
     label_source: file.label_source,
   };
+}
+
+/** The Reader's highlights: the reading's quotes from quote-mcp, or none, with why, when it can't be asked. */
+async function quotesFor(stores: Stores, uuid: string, from: number, to: number) {
+  const base = stores.config.quoteMcpUrl;
+  if (!base) return { quotes: [], quote_tags: [], quotes_error: "quote-mcp isn't set up here (READINGS_QUOTE_MCP_URL)." };
+  try {
+    const { quotes, tags, site } = await readerQuotes(stores, base, uuid, from, to);
+    return { quotes, quote_tags: tags, ...(site ? { public_site: site } : {}) };
+  } catch (error) {
+    if (error instanceof QuoteMcpError) return { quotes: [], quote_tags: [], quotes_error: error.message };
+    throw error;
+  }
+}
+
+async function readJson(req: IncomingMessage): Promise<unknown> {
+  const chunks: Buffer[] = [];
+  let size = 0;
+  for await (const chunk of req) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    size += buf.length;
+    if (size > 64 * 1024) return null;
+    chunks.push(buf);
+  }
+  try {
+    return JSON.parse(Buffer.concat(chunks).toString("utf8"));
+  } catch {
+    return null;
+  }
+}
+
+/** Whether these are a quote's ends: whole pages from 1, and whole offsets from 0. */
+function isEnds(at: unknown): at is ReaderAdjustRequest["at"] {
+  if (typeof at !== "object" || at === null) return false;
+  const { start_page, start_offset, end_page, end_offset } = at as Record<string, unknown>;
+  const from = (n: unknown, least: number) => Number.isSafeInteger(n) && (n as number) >= least;
+  return from(start_page, 1) && from(start_offset, 0) && from(end_page, 1) && from(end_offset, 0);
+}
+
+/**
+ * The Reader's save (no quote id) or its move of a saved quote's ends (quote id): checked and saved by quote-mcp as
+ * the person signed in, as papers-mcp's Reader does.
+ */
+async function readerQuoteAction(stores: Stores, id: string, quote: number | null, body: unknown, by: string): Promise<{ status: number; body: unknown }> {
+  const no = (status: number, reason: string) => ({ status, body: { saved: false, reason, error: reason } });
+  const base = stores.config.quoteMcpUrl;
+  if (!base) return no(503, "Saving quotes needs quote-mcp (READINGS_QUOTE_MCP_URL).");
+  let uuid: string;
+  try {
+    const resolved = resolveReading(stores, id);
+    if (resolved.file?.status !== "indexed") return no(404, "This reading has no indexed text.");
+    uuid = resolved.reading.uuid;
+  } catch (err) {
+    if (err instanceof ToolError) return no(404, "Reading not found.");
+    throw err;
+  }
+  const b = (typeof body === "object" && body !== null ? body : {}) as Record<string, unknown>;
+  try {
+    if (quote === null) {
+      if (typeof b.text !== "string" || !b.text.trim()) return no(400, "Send the text to save.");
+      return {
+        status: 200,
+        body: await saveReaderQuote(stores, base, uuid, {
+          text: b.text, ...(Number.isInteger(b.page) ? { page: b.page as number } : {}), ...(typeof b.comment === "string" && b.comment ? { comment: b.comment } : {}),
+          ...(Array.isArray(b.tags) ? { tags: b.tags.map(String) } : {}), ...(typeof b.request_id === "string" ? { request_id: b.request_id } : {}),
+        }, by),
+      };
+    }
+    if (typeof b.text !== "string" || !b.text.trim() || typeof b.was !== "string" || !b.was.trim()) return no(400, "Send text and was: the words between the new ends, and those highlighted before.");
+    if (!isEnds(b.at)) return no(400, "Send at: { start_page, start_offset, end_page, end_offset }, pages from 1.");
+    const answer = await adjustReaderQuote(stores, base, uuid, quote, { text: b.text, was: b.was, at: b.at, request_id: typeof b.request_id === "string" ? b.request_id : "" }, by);
+    return answer ? { status: 200, body: answer } : no(404, `Quote ${quote} isn't one of this reading's quotes.`);
+  } catch (error) {
+    if (error instanceof QuoteMcpError) return no(502, error.message);
+    throw error;
+  }
 }
 
 /** Handles `/admin/readings`, `/admin/readings/<uuid>`, `/read`, `/pages`, and edit POST routes. */
@@ -539,10 +622,30 @@ export async function handleReadingsRoute(
     return true;
   }
 
+  const mQuote = /^\/admin\/readings\/([^/]+)\/quotes(?:\/(\d{1,15}))?$/.exec(pathname);
+  if (mQuote) {
+    if (method !== "POST") {
+      sendJson(res, 405, { error: "POST a quote." });
+      return true;
+    }
+    // Only from the Reader's own page, as JSON.
+    if (!sameOrigin(req)) {
+      sendJson(res, 403, { error: "Save from the Reader." });
+      return true;
+    }
+    if (!String(req.headers["content-type"] ?? "").startsWith("application/json")) {
+      sendJson(res, 415, { error: "Send JSON." });
+      return true;
+    }
+    const answer = await readerQuoteAction(stores, decodeURIComponent(mQuote[1]), mQuote[2] ? Number(mQuote[2]) : null, await readJson(req), actor);
+    sendJson(res, answer.status, answer.body);
+    return true;
+  }
+
   const mPages = /^\/admin\/readings\/([^/]+)\/pages$/.exec(pathname);
   if (mPages && method === "GET") {
     const id = decodeURIComponent(mPages[1]);
-    const data = buildReaderPages(stores, id, url.searchParams);
+    const data = await buildReaderPages(stores, id, url.searchParams);
     if (!data) {
       sendJson(res, 404, { error: "Reading not found or not indexed." });
       return true;

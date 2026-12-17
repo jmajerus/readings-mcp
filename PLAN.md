@@ -522,80 +522,26 @@ Strong ETag (`If-None-Match` → `304`), `{ version: 1, readings: [...] }`. Incl
 
 ### 3. `quote-mcp` contract
 
-Mirrors `papers-mcp/src/anchors.ts` and `corpus-mcp/src/anchors.ts` verbatim, honoring `quote-mcp/docs/dev-briefs/unpaginated-locators.md`:
+As built in Stage 5 (`src/anchors.ts`), the same API `papers-mcp/src/anchors.ts` answers, keyed by reading, and honoring `quote-mcp/docs/dev-briefs/unpaginated-locators.md`. Where this differs from the first draft, the suite's convention won (the Stage 5 harmonization note).
 
-- **`GET /api/readings/items`** (strong ETag):
+- **`GET /api/readings/items`** (strong ETag, `If-None-Match` → `304`): active, indexed readings only.
   ```json
-  {
-    "version": 1,
-    "items": [
-      {
-        "reading_uuid": "9c3f8a1e-...",
-        "zotero": { "library": "users/827407", "key": "ABCD1234", "relation": "same" },
-        "citekey": "doe2025tyranny",
-        "title": "The Tyranny of Metrics in Everyday Life",
-        "format": "html",
-        "coverage": "full",
-        "excerpt_range": null,
-        "sha256": "…",
-        "indexed_at": "2026-12-17T06:00:00.000Z"
-      }
-    ]
-  }
+  { "version": 1, "items": [{ "reading_uuid": "9c3f8a1e-…", "key": "reading:9c3f8a1e-…",
+      "zotero": { "library": "users/827407", "key": "ABCD1234", "relation": "same" },
+      "citekey": "doe2025tyranny", "citekey_source": "zotero", "title": "…", "format": "html",
+      "coverage": "full", "excerpt_range": null, "sha256": "…", "indexed_at": "2026-12-17T06:00:00.000Z" }] }
   ```
-- **`POST /api/verify`** `{ reading, text, file_page? }` (also accepting `item` or `book` as an alias for `reading` so a unified client needs no branching):
-  - `reading` resolves `reading:<uuid>`, bare UUID, `zotero:<library>/<key>`, Zotero item key, or citekey. If a Zotero `book` key has multiple excerpts, searches across all of its indexed excerpts (returning `match: true` for the excerpt that holds the passage, or `409 ambiguous` only if two distinct excerpts match identically).
-  - Returns:
-    ```json
-    {
-      "match": true,
-      "exact": true,
-      "text": "…",
-      "locator": "p. 84",
-      "file_page": 3,
-      "end_file_page": 3,
-      "page_label": "84",
-      "end_page_label": "84",
-      "label_source": "pinned",
-      "section": "Chapter 4: The Quiet Shift",
-      "paragraph": null,
-      "anchor": {
-        "reading_uuid": "9c3f8a1e-...",
-        "zotero": { "library": "users/827407", "key": "ABCD1234" },
-        "sha256": "…",
-        "start_page": 2,
-        "start_offset": 120,
-        "end_page": 2,
-        "end_offset": 340,
-        "page_label": "84",
-        "end_page_label": "84",
-        "label_source": "pinned",
-        "section": "Chapter 4: The Quiet Shift",
-        "paragraph": null,
-        "prefix": "…",
-        "suffix": "…",
-        "text": "…"
-      },
-      "reading": {
-        "reading_uuid": "9c3f8a1e-...",
-        "key": "reading:9c3f8a1e-...",
-        "zotero": { "library": "users/827407", "key": "ABCD1234", "relation": "excerpt_of" },
-        "title": "…",
-        "authors": ["…"],
-        "year": 2025,
-        "citekey": "…",
-        "format": "pdf",
-        "coverage": "excerpt",
-        "excerpt_range": "chap. 4, pp. 82–115"
-      }
-    }
-    ```
-  - Rules match `unpaginated-locators.md` §3: for `label_source: "file"` or `"unpaginated"`, `page_label`, `end_page_label`, and `locator` are `null`. For unpaginated formats, `paragraph` carries the 1-based `para_num` when available.
-  - Errors: `404 { error: "no-reading" }`, `404 { error: "no-text", reading }`, `409 { error: "ambiguous", readings }`, `400 { error }`.
-- **`POST /api/anchors`** `{ quote_id, anchor }`: validates `reading_uuid`, `sha256`, offsets, wording, and optional ligature `reading`; returns `201` (stored), `200` (unchanged or `replaced: true`), `404` (`no-reading`/`no-text`), or `409` (`stale-anchor`).
+- **`POST /api/verify`** `{ reading, text, file_page? }` (`item` and `book` accepted as aliases for `reading`).
+  - `reading` resolves `reading:<uuid>`, bare UUID, `zotero:<library>/<key>`, Zotero item key, or citekey. A Zotero item's key (or its Zotero citekey) names every reading linked to it, so a shelf `book` key searches all its indexed excerpts; the passage must be in exactly one (`409 ambiguous` when it is in more).
+  - Match → `200 { match: true, exact, text, restored?, locator, file_page, end_file_page, page_label, end_page_label, label_source, section, paragraph, end_paragraph, anchor, reading }`. `locator` is the printed-page text (`"p. 84"` / `"pp. 84–85"`) or `null`, as `papers-mcp` gives it: `null` whenever `label_source` is `file` or `unpaginated` (as are `page_label` and `end_page_label`); `section` and 1-based `paragraph` then say where, and `quote-mcp` builds `sec.` / `chap.` / `para. N` from them.
+  - No match → `200 { match: false, closest, reading }`.
+  - `reading` (ReadingRef) = `{ reading_uuid, key, zotero: { library, key, relation } | null, title, authors, year, citekey, citekey_source, format, coverage, excerpt_range }`.
+  - Errors: `400 { error }`, `404 { error: "no-reading" }`, `404 { error: "no-text", reading }`, `409 { error: "ambiguous", readings }`.
+- **Anchor** = `{ reading_uuid, sha256, start_page, start_offset, end_page, end_offset, page_label, end_page_label, label_source, section, paragraph, prefix, suffix, text, reading? }` (pages 0-based and opaque; `reading` is the ligature-restored wording, as `papers-mcp`/`corpus-mcp` anchors carry it). **No `zotero` field**: `quote-mcp` tells `papers-mcp` anchors by their `zotero` object, so a readings anchor routes on `reading_uuid` alone.
+- **`POST /api/anchors`** `{ quote_id, anchor }`: checks the file (`sha256`), the wording at the offsets, and any ligature `reading`; `201` stored, `200` unchanged or `replaced: true`, `404` `no-reading`/`no-text`, `409` `stale-anchor`.
 - **`DELETE /api/anchors/<quote_id>`**: `204` or `404 { error: "no-anchor" }`.
-- **`GET /api/anchors/changes?since=N`**: `{ log, changes: [{ seq, quote_id, kind, status, anchor, at }], last }`.
-- **Distinguishing anchors in `quote-mcp`**: `corpus-mcp` anchors carry `calibre_uuid`; `papers-mcp` anchors carry `zotero` + `attachment` (no `reading_uuid`); `readings-mcp` anchors carry `reading_uuid` (plus optional `zotero`). Unambiguous across all three services.
+- **`GET /api/anchors/changes?since=N`**: `{ log, changes: [{ seq, quote_id, kind, status, anchor, at }], last }`; kinds `stored`, `replaced`, `reanchored`, `orphaned`, `found`, `deleted`. `reanchorAnchors()` runs at the end of every `indexReadings()` (refresh, uploads, URL capture, Paperless) and after every `pin_page_labels` and Zotero link change.
+- **Reader** (`src/quoteMcp.ts`, `src/web/readings.ts`): highlights from `quote-mcp`'s `GET /api/readings/quotes?reading=reading:<uuid>` placed by the anchors here; select-to-save `POST /admin/readings/<uuid>/quotes` → `quote-mcp` `POST /api/readings/quotes` (`work: "reading:<uuid>"`); drag-to-adjust `POST /admin/readings/<uuid>/quotes/<id>` → `POST /api/readings/quotes/<id>/adjust`; `/admin/quotes` lists anchors with `quote-mcp`'s `POST /api/readings/public` flags; `/admin/quotes/<id>` redirects to `quote-mcp`'s admin.
 
 ---
 

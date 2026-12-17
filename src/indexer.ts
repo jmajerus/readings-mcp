@@ -4,6 +4,7 @@ import { textQuality, type LabelPage, type LabelPin, type LabelSource, type Prod
 import { now, type ReadingRow, type StoredAuthor } from "./db.js";
 import { currentExtractorVersion, extractReading } from "./extract/index.js";
 import { readStoredFile } from "./files.js";
+import { reanchorAnchors } from "./anchors.js";
 import { LABEL_RULES, decideLabels, numberingOf } from "./labels.js";
 
 export interface IndexSummary {
@@ -12,6 +13,8 @@ export interface IndexSummary {
   skipped: number;
   relabeled: number;
   pruned: number;
+  /** Quote anchors kept in step with the new text and labels (reanchorAnchors). */
+  anchors: { reanchored: number; orphaned: number; found: number };
   errors: { uuid: string; message: string }[];
 }
 
@@ -278,6 +281,7 @@ export async function indexReadings(
     indexed: 0,
     skipped: 0,
     relabeled: 0,
+    anchors: { reanchored: 0, orphaned: 0, found: 0 },
     pruned,
     errors: [],
   };
@@ -433,6 +437,9 @@ export async function indexReadings(
   // Record label rules version so future upgrades know when to relabel.
   index.prepare("INSERT INTO meta (key, value) VALUES ('label_rules', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value")
     .run(LABEL_RULES);
+
+  // Quote anchors follow the text: a re-extracted file or new labels move them, and quote-mcp follows the changes.
+  summary.anchors = reanchorAnchors(data, index);
 
   return summary;
 }

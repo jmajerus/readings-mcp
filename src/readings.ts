@@ -20,6 +20,7 @@ import {
 } from "./db.js";
 import { type EffectiveReading, formatAuthorsDisplay, resolveCsl, resolveEffectiveReading } from "./csl.js";
 import { readStoredFile } from "./files.js";
+import { reanchorAnchors } from "./anchors.js";
 import { relabelReading } from "./indexer.js";
 import { paperlessStatus } from "./paperless.js";
 import { syncZoteroMirror } from "./zotero.js";
@@ -853,6 +854,7 @@ export function pinPageLabels(
   }
 
   const rel = relabelReading(stores.data, stores.index, reading.uuid);
+  const anchors = reanchorAnchors(stores.data, stores.index, [reading.uuid]);
   const sample = (rel?.labels ?? []).slice(0, 10).map((label, i) => ({
     file_page: i + 1,
     page_label: labelToSend(label, rel?.source ?? null),
@@ -864,6 +866,7 @@ export function pinPageLabels(
     label_source: rel?.source ?? null,
     page_count: pageCount,
     sample,
+    anchors,
   };
 }
 
@@ -935,6 +938,7 @@ export function pinCitekey(
 
   if (relabelNeeded && reading.format === "pdf") {
     relabelReading(stores.data, stores.index, reading.uuid);
+    reanchorAnchors(stores.data, stores.index, [reading.uuid]);
   }
 
   return pinCitekeyView(stores, reading.uuid);

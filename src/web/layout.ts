@@ -123,6 +123,7 @@ export const ADMIN_NAV: [label: string, href: string][] = [
   ["Overview", "/admin"],
   ["Readings", "/admin/readings"],
   ["Intake", "/admin/intake"],
+  ["Quotes", "/admin/quotes"],
   ["Sync", "/admin/sync"],
   ["Changes", "/admin/changes"],
   ["Health", "/admin/health"],
