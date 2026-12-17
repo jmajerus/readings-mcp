@@ -146,7 +146,18 @@ export function extractHtml(bytes: Uint8Array, sourceUrl?: string | null): Extra
   const ogTitle = metaContent(document, ['meta[property="og:title"]', 'meta[name="twitter:title"]', 'meta[name="citation_title"]']);
   const docTitle = cleanText(document.querySelector("title")?.textContent ?? "");
   const venue = ld.venue ?? metaContent(document, ['meta[property="og:site_name"]', 'meta[name="application-name"]', 'meta[name="publisher"]']);
-  const url = sourceUrl ?? ld.url ?? metaContent(document, ['meta[property="og:url"]']) ?? canonical ?? sf.url ?? null;
+  const rawDocUrl = canonical ?? metaContent(document, ['meta[property="og:url"]']) ?? ld.url ?? sf.url ?? null;
+  let url: string | null = sourceUrl ?? null;
+  if (rawDocUrl) {
+    try {
+      const resolved = sourceUrl ? new URL(rawDocUrl, sourceUrl) : new URL(rawDocUrl);
+      if (resolved.protocol === "http:" || resolved.protocol === "https:") {
+        url = resolved.toString();
+      }
+    } catch {
+      // Ignore malformed canonical/og:url and fall back to sourceUrl
+    }
+  }
   const rawDate = ld.date ?? metaContent(document, [
     'meta[property="article:published_time"]', 'meta[name="publish-date"]', 'meta[name="date"]',
     'meta[name="citation_publication_date"]', 'meta[name="dc.date"]', 'meta[name="dcterms.issued"]',
