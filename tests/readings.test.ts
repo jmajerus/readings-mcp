@@ -314,6 +314,14 @@ Keepers trimmed wicks every four hours through winter storms.
       expect(feed.find((r) => r.reading_uuid === essay.uuid)?.zotero?.matched_by).toBe("reading_id");
       expect(feed.find((r) => r.reading_uuid === ch4.uuid)?.zotero).toMatchObject({ key: "BOOK1234", relation: "excerpt_of", matched_by: "pinned" });
 
+      // A linked chapter is cited as its book: cite_passage names the book's citekey and never says to file the chapter
+      const chCite = await citePassage(env.stores, { reading: ch4.key, file_page: 1 });
+      expect(chCite.book).toEqual({ zotero: "zotero:users/827407/BOOK1234", citekey: "eisenstein1979craft", title: "The Craft of Printing" });
+      expect(chCite.warnings?.join(" ")).toMatch(/cite the book \(citekey "eisenstein1979craft"/);
+      expect(chCite.warnings?.join(" ")).not.toMatch(/file_reading/);
+      const essayCite = await citePassage(env.stores, { reading: essay.key, file_page: 1 });
+      expect(essayCite).not.toHaveProperty("book");
+
       // Status reports counts cleanly
       const st = readingsStatus(env.stores);
       expect(st.readings).toBe(3);
