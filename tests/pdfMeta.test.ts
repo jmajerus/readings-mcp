@@ -88,12 +88,42 @@ describe("PDF frontmatter & Info metadata extraction", () => {
     );
     expect(junk).toEqual({});
 
+    const placeholder = extractPdfFrontmatter(
+      [{ paragraphs: ["Plain text."] }],
+      { title: "Article 14", author: "Scanner" },
+    );
+    expect(placeholder).toEqual({});
+
+    // Titles merely starting with "Article" or "Paper" must NOT be dropped as junk
+    const articleTitle = extractPdfFrontmatter(
+      [{ paragraphs: ["Plain text."] }],
+      { title: "Article on Political Obligation", author: "Ada Lovelace" },
+    );
+    expect(articleTitle.title).toBe("Article on Political Obligation");
+    expect(articleTitle.authors).toEqual([{ family: "Lovelace", given: "Ada" }]);
+
     const clean = extractPdfFrontmatter(
       [{ paragraphs: ["An essay opening paragraph without a repository cover sheet."] }],
       { title: "Notes on Civic Architecture", author: "Ada Lovelace" },
     );
     expect(clean.title).toBe("Notes on Civic Architecture");
     expect(clean.authors).toEqual([{ family: "Lovelace", given: "Ada" }]);
+  });
+
+  it("preserves internal punctuation in citation titles such as 'Why? A Reconsideration.'", () => {
+    const meta = extractPdfFrontmatter([
+      {
+        paragraphs: [
+          "Recommended Citation",
+          "Doe, J. (2021). Why? A Reconsideration. Journal of Civic Studies, Vol. 12 No. 3, 45-60.",
+          "Retrieved from https://example.edu/jcs/vol12/iss3/4",
+        ],
+      },
+    ]);
+    expect(meta.title).toBe("Why? A Reconsideration");
+    expect(meta.venue).toBe("Journal of Civic Studies");
+    expect(meta.pagesRange).toBe("45-60");
+    expect(meta.year).toBe(2021);
   });
 
   it("backfills cover-page metadata into readings on PDF indexing without overwriting manual edits", async () => {

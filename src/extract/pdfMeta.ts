@@ -26,8 +26,10 @@ export interface PdfFrontmatterPage {
   margins?: string[];
 }
 
-const JUNK_TITLE =
-  /^(?:untitled|document\s*\d*|microsoft\s+word|powerpoint|excel|slide\s*\d+|scan\s*\d*|img[_-]?\d+|page\s*\d+|acrobat|adobe|pdf|full\s*text|article\s*\d*|download|paper\s*\d*|file\s*\d*|print|output|temp|tmp)\b/i;
+const PLACEHOLDER_TITLE =
+  /^(?:untitled(?:\s*\d+)?|document\s*\d*|microsoft\s+word|powerpoint(?:\s+presentation)?|excel|slide\s*\d+|scan\s*\d*|img[_-]?\d+|page\s*\d+|acrobat|adobe|pdf|full\s*text|article\s*\d*|download\s*\d*|paper\s*\d*|file\s*\d*|print|output|temp|tmp)$/i;
+
+const EXPORT_STUB_TITLE = /^(?:microsoft\s+word\s*[-–—:]|powerpoint\s+presentation\s*[-–—:]|acrobat\s+distiller)/i;
 
 const FILE_EXT_TITLE = /\.(?:pdf|docx?|pptx?|xlsx?|indd|tex|ps|eps|html?|txt|rtf|jpe?g|png|tiff?)$/i;
 
@@ -110,7 +112,7 @@ function isCleanTitle(raw: string | null | undefined): string | null {
   const s = raw.replace(/\s+/g, " ").trim();
   if (s.length < 3 || s.length > 300) return null;
   if (!/\p{L}{2,}/u.test(s)) return null;
-  if (JUNK_TITLE.test(s) || FILE_EXT_TITLE.test(s)) return null;
+  if (PLACEHOLDER_TITLE.test(s) || EXPORT_STUB_TITLE.test(s) || FILE_EXT_TITLE.test(s)) return null;
   // Reject opaque single-token slugs like "article_14_final" or "00123ab4"
   if (!/\s/.test(s) && /[_0-9]/.test(s)) return null;
   return s;
@@ -124,14 +126,14 @@ function isCleanInfoAuthor(raw: string | null | undefined): StoredAuthor[] {
   return parseCitationAuthors(s);
 }
 
-/** Splits a citation tail `<Title>. <Venue>, Vol. ...` at the sentence terminator after the title. */
+/** Splits a citation tail `<Title>. <Venue>, Vol. ...` at the title/venue boundary. */
 function splitTitleAndVenue(rest: string): { title: string; tail: string } | null {
   const s = rest.trim();
   if (!s) return null;
 
-  // Match sentence-ending punctuation followed by whitespace and a likely venue start,
-  // skipping common abbreviations ("St.", "Dr.", "Mr.", "Mrs.", "Ms.", "U.S.", "Vol.", "No.")
-  // and single-letter initials ("Q.").
+  // Collect all candidate sentence boundaries followed by an uppercase/quote start,
+  // skipping common abbreviations ("St.", "Dr.", "U.S.", "Vol.", "No.") and initials ("Q.").
+  const candidates: { title: string; tail: string }[] = [];
   const re = /([.?!])\s+(?=[A-Z\p{Lu}"“'‘])/gu;
   let m: RegExpExecArray | null;
   while ((m = re.exec(s)) !== null) {
@@ -143,10 +145,22 @@ function splitTitleAndVenue(rest: string): { title: string; tail: string } | nul
     const title = s.slice(0, m[1] === "." ? endIdx : endIdx + 1).replace(/^["“'‘]+|["”'’]+$/g, "").trim();
     const tail = s.slice(endIdx + 1).trim();
     if (title.length >= 3 && tail.length >= 3) {
-      return { title, tail };
+      candidates.push({ title, tail });
     }
   }
-  return null;
+  if (!candidates.length) return null;
+  if (candidates.length === 1) return candidates[0];
+
+  // Prefer the rightmost boundary whose tail carries citation venue/volume/page cues (so internal
+  // title punctuation like "Why? A Reconsideration. Journal of ..., Vol. 12, 45-60." keeps the full title).
+  const hasVenueCue = (tail: string) => {
+    const parsed = parseVenueTail(tail);
+    return Boolean(parsed.venue && (parsed.itemType || parsed.pagesRange || parsed.year));
+  };
+  for (let i = candidates.length - 1; i >= 0; i--) {
+    if (hasVenueCue(candidates[i].tail)) return candidates[i];
+  }
+  return candidates[candidates.length - 1];
 }
 
 /** Parses venue, pages range, and item type from the post-title portion of a citation or JSTOR Source line. */
