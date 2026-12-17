@@ -1,6 +1,8 @@
+import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { PassThrough } from "node:stream";
 import { captureUrl } from "../capture.js";
+import { getMeta, setMeta } from "../db.js";
 import { dismissIntake, fileReading, filingIdent, intakeWorklist } from "../filing.js";
 import { type Stores, ToolError } from "../readings.js";
 import { refresh } from "../refresh.js";
@@ -30,14 +32,38 @@ function sendJson(res: ServerResponse, status: number, body: unknown) {
   res.end(JSON.stringify(body));
 }
 
-/** Basic same-origin check on state-changing admin POSTs to prevent cross-site form submits. */
-function checkSameOrigin(req: IncomingMessage): void {
+function csrfSecret(stores: Stores): string {
+  const existing = getMeta(stores.data, "csrf_secret");
+  if (existing && existing.length >= 32) return existing;
+  const fresh = randomBytes(32).toString("hex");
+  setMeta(stores.data, "csrf_secret", fresh);
+  return fresh;
+}
+
+/** Deterministic per-actor HMAC CSRF token bound to the server's persistent secret in data.db. */
+export function makeCsrfToken(stores: Stores, actor: string): string {
+  return createHmac("sha256", csrfSecret(stores)).update(`readings-intake:${actor}`).digest("hex");
+}
+
+function verifyCsrfToken(stores: Stores, actor: string, supplied: string | null | undefined): void {
+  if (!supplied || typeof supplied !== "string") {
+    throw new ToolError("Missing CSRF token. Reload /admin/intake and try again.", "csrf");
+  }
+  const expected = Buffer.from(makeCsrfToken(stores, actor), "utf8");
+  const actual = Buffer.from(supplied.trim(), "utf8");
+  if (expected.length !== actual.length || !timingSafeEqual(expected, actual)) {
+    throw new ToolError("Invalid CSRF token. Reload /admin/intake and try again.", "csrf");
+  }
+}
+
+/** Rejects explicit cross-site / cross-origin browser headers in addition to requiring a valid CSRF token. */
+function checkOriginHeaders(req: IncomingMessage): void {
   const sfs = req.headers["sec-fetch-site"];
   if (typeof sfs === "string" && sfs !== "same-origin" && sfs !== "none") {
     throw new ToolError("Cross-site POST rejected.", "csrf");
   }
-  const origin = req.headers.origin;
   const host = req.headers.host;
+  const origin = req.headers.origin;
   if (typeof origin === "string" && host) {
     try {
       if (new URL(origin).host.toLowerCase() !== host.toLowerCase()) {
@@ -46,6 +72,17 @@ function checkSameOrigin(req: IncomingMessage): void {
     } catch (err) {
       if (err instanceof ToolError) throw err;
       throw new ToolError("Invalid Origin header.", "csrf");
+    }
+  }
+  const referer = req.headers.referer;
+  if (!origin && typeof referer === "string" && host) {
+    try {
+      if (new URL(referer).host.toLowerCase() !== host.toLowerCase()) {
+        throw new ToolError("Cross-origin Referer rejected.", "csrf");
+      }
+    } catch (err) {
+      if (err instanceof ToolError) throw err;
+      throw new ToolError("Invalid Referer header.", "csrf");
     }
   }
 }
@@ -63,9 +100,9 @@ async function readForm(req: IncomingMessage): Promise<URLSearchParams> {
 }
 
 /**
- * Streams a single-file `multipart/form-data` upload directly into `saveUploadStream()` without
- * buffering the file body in RAM (uses a tiny rolling tail buffer only to strip the closing
- * `\r\n--boundary` footer).
+ * Streams a `multipart/form-data` form upload directly into `saveUploadStream()` without buffering
+ * the file body in RAM. Supports small text fields (such as `_csrf`) before the file part and
+ * validates the CSRF token before streaming any file bytes to disk.
  */
 async function uploadMultipartStream(
   req: IncomingMessage,
@@ -80,18 +117,27 @@ async function uploadMultipartStream(
   const closeDelim = Buffer.from(`\r\n--${boundaryStr}`);
   const headerSep = Buffer.from("\r\n\r\n");
 
-  let headerBuf = Buffer.alloc(0);
-  let headerParsed = false;
-  let filename = "upload.bin";
-  let tail = Buffer.alloc(0);
+  const headerCsrf = typeof req.headers["x-csrf-token"] === "string" ? req.headers["x-csrf-token"] : null;
+  let csrfChecked = false;
+  if (headerCsrf) {
+    verifyCsrfToken(stores, actor, headerCsrf);
+    csrfChecked = true;
+  }
+
+  let preBuf = Buffer.alloc(0);
+  let streamingFile = false;
   let finishedFile = false;
+  let tail = Buffer.alloc(0);
 
   const fileStream = new PassThrough();
   let savePromise: Promise<SaveUploadResult> | null = null;
 
-  const startSave = (name: string) => {
-    savePromise = saveUploadStream(stores, name, fileStream, actor);
-    // Prevent unhandled rejection if request errors before we await savePromise
+  const beginFileStream = (filename: string) => {
+    if (!csrfChecked) {
+      throw new ToolError("Missing CSRF token. Reload /admin/intake and try again.", "csrf");
+    }
+    streamingFile = true;
+    savePromise = saveUploadStream(stores, filename, fileStream, actor);
     savePromise.catch(() => {});
   };
 
@@ -100,32 +146,53 @@ async function uploadMultipartStream(
       const chunk = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk);
       if (finishedFile) continue;
 
-      if (!headerParsed) {
-        headerBuf = Buffer.concat([headerBuf, chunk]);
-        if (headerBuf.length > 64 * 1024) {
-          throw new ToolError("Multipart headers too large.", "bad_upload");
+      if (!streamingFile) {
+        preBuf = Buffer.concat([preBuf, chunk]);
+        if (preBuf.length > 64 * 1024) {
+          throw new ToolError("Multipart preamble/headers too large.", "bad_upload");
         }
-        const bPos = headerBuf.indexOf(openDelim);
-        if (bPos < 0) continue;
-        const hEnd = headerBuf.indexOf(headerSep, bPos + openDelim.length);
-        if (hEnd < 0) continue;
+        // Parse any small text fields (e.g. `_csrf`) that appear before the file part
+        while (!streamingFile) {
+          const bPos = preBuf.indexOf(openDelim);
+          if (bPos < 0) break;
+          const afterDelim = bPos + openDelim.length;
+          if (preBuf.length < afterDelim + 2) break;
+          if (preBuf[afterDelim] === 0x2d && preBuf[afterDelim + 1] === 0x2d) {
+            // Closing `--boundary--` with no file part
+            break;
+          }
+          const hEnd = preBuf.indexOf(headerSep, afterDelim);
+          if (hEnd < 0) break;
 
-        const headersText = headerBuf.subarray(bPos + openDelim.length, hEnd).toString("utf8");
-        const fnMatch = /filename="([^"]+)"/i.exec(headersText);
-        filename = fnMatch?.[1] || "upload.bin";
-        headerParsed = true;
-        startSave(filename);
+          const headersText = preBuf.subarray(afterDelim, hEnd).toString("utf8");
+          const fnMatch = /filename="([^"]+)"/i.exec(headersText);
+          const nameMatch = /\bname="([^"]+)"/i.exec(headersText);
+          const partBodyStart = hEnd + 4;
 
-        const bodyPiece = headerBuf.subarray(hEnd + 4);
-        headerBuf = Buffer.alloc(0);
-        if (bodyPiece.length) {
-          tail = bodyPiece;
+          if (fnMatch) {
+            beginFileStream(fnMatch[1] || "upload.bin");
+            const remaining = preBuf.subarray(partBodyStart);
+            preBuf = Buffer.alloc(0);
+            if (remaining.length) tail = remaining;
+            break;
+          }
+
+          // Non-file field (like `_csrf`): wait for its closing boundary
+          const nextBoundary = preBuf.indexOf(closeDelim, partBodyStart);
+          if (nextBoundary < 0) break;
+          const fieldVal = preBuf.subarray(partBodyStart, nextBoundary).toString("utf8");
+          if (nameMatch?.[1] === "_csrf") {
+            verifyCsrfToken(stores, actor, fieldVal);
+            csrfChecked = true;
+          }
+          // Advance preBuf to start at `--boundary` of the next part
+          preBuf = preBuf.subarray(nextBoundary + 2);
         }
       } else {
         tail = tail.length ? Buffer.concat([tail, chunk]) : chunk;
       }
 
-      if (headerParsed && tail.length) {
+      if (streamingFile && tail.length) {
         const endPos = tail.indexOf(closeDelim);
         if (endPos >= 0) {
           if (endPos > 0) {
@@ -137,7 +204,6 @@ async function uploadMultipartStream(
           finishedFile = true;
           fileStream.end();
         } else {
-          // Keep at most `closeDelim.length` bytes in `tail` in case the boundary straddles chunks
           const safeLen = tail.length - closeDelim.length;
           if (safeLen > 0) {
             const flush = tail.subarray(0, safeLen);
@@ -150,7 +216,7 @@ async function uploadMultipartStream(
       }
     }
 
-    if (!headerParsed || !savePromise) {
+    if (!streamingFile || !savePromise) {
       throw new ToolError("Malformed multipart upload (missing file part).", "bad_upload");
     }
     if (!finishedFile) {
@@ -164,8 +230,10 @@ async function uploadMultipartStream(
   }
 }
 
-function renderIntakePage(stores: Stores, notice?: string | null, error?: string | null): string {
+function renderIntakePage(stores: Stores, actor: string, notice?: string | null, error?: string | null): string {
   const work = intakeWorklist(stores, { limit: 100 });
+  const csrf = makeCsrfToken(stores, actor);
+  const csrfInput = `<input type="hidden" name="_csrf" value="${esc(csrf)}">`;
   const badge = (state: string) => {
     const colors: Record<string, string> = {
       unfiled: "#334155",
@@ -214,6 +282,7 @@ function renderIntakePage(stores: Stores, notice?: string | null, error?: string
               (f) => `<li style="margin-bottom:8px">
                 <code>${esc(f.url)}</code> — ${esc(f.error)}
                 <form method="post" action="/admin/intake/dismiss" style="display:inline;margin-left:8px">
+                  ${csrfInput}
                   <input type="hidden" name="target" value="${esc(f.ident)}">
                   <button type="submit" style="font-size:11px">Dismiss</button>
                 </form>
@@ -266,6 +335,7 @@ function renderIntakePage(stores: Stores, notice?: string | null, error?: string
     <section class="card">
       <h2>Capture web URL</h2>
       <form method="post" action="/admin/intake/capture">
+        ${csrfInput}
         <label style="display:block;font-size:13px;margin-bottom:6px">Article, essay, newsletter, or PDF URL</label>
         <input type="url" name="url" required placeholder="https://example.org/essay">
         <div style="margin-top:10px;display:flex;gap:8px;align-items:center">
@@ -279,6 +349,7 @@ function renderIntakePage(stores: Stores, notice?: string | null, error?: string
       <h2>Upload reading file</h2>
       <div id="dropzone">Drop .pdf, .html (SingleFile), .md, .epub, or .docx files here</div>
       <form method="post" action="/admin/intake/upload" enctype="multipart/form-data" style="margin-top:10px;display:flex;gap:8px;align-items:center">
+        ${csrfInput}
         <input type="file" name="file" accept=".pdf,.html,.htm,.md,.markdown,.epub,.docx" required>
         <button type="submit" class="primary">Upload</button>
       </form>
@@ -297,6 +368,7 @@ function renderIntakePage(stores: Stores, notice?: string | null, error?: string
       Filed: <strong>${work.counts.filed}</strong>
     </div>
     <form method="post" id="worklist-form">
+      ${csrfInput}
       <div class="actions">
         <button type="submit" formaction="/admin/intake/prepare">Prepare filing</button>
         <button type="submit" formaction="/admin/intake/send" class="primary" ${work.zotero_mcp_enabled ? "" : "disabled title='READINGS_ZOTERO_MCP_URL is off'"}>File in Zotero</button>
@@ -315,6 +387,7 @@ function renderIntakePage(stores: Stores, notice?: string | null, error?: string
   ${failedHtml}
 
   <script>
+    const CSRF_TOKEN = ${JSON.stringify(csrf)};
     const toggle = document.getElementById("toggle-all");
     toggle?.addEventListener("change", () => {
       document.querySelectorAll('input[name="reading"]').forEach((cb) => { cb.checked = toggle.checked; });
@@ -332,7 +405,11 @@ function renderIntakePage(stores: Stores, notice?: string | null, error?: string
         for (const f of files) {
           const res = await fetch("/admin/intake/upload", {
             method: "POST",
-            headers: { "x-filename": encodeURIComponent(f.name), "content-type": f.type || "application/octet-stream" },
+            headers: {
+              "x-filename": encodeURIComponent(f.name),
+              "x-csrf-token": CSRF_TOKEN,
+              "content-type": f.type || "application/octet-stream",
+            },
             body: f,
           });
           const data = await res.json().catch(() => ({ error: res.statusText }));
@@ -361,19 +438,21 @@ export async function handleIntakeRoute(
   if (pathname === "/admin/intake" && method === "GET") {
     const notice = url.searchParams.get("notice");
     const error = url.searchParams.get("error");
-    sendHtml(res, 200, renderIntakePage(stores, notice, error));
+    sendHtml(res, 200, renderIntakePage(stores, actor, notice, error));
     return true;
   }
 
   if (!pathname.startsWith("/admin/intake/") || method !== "POST") return false;
 
-  checkSameOrigin(req);
-
   try {
+    checkOriginHeaders(req);
+
     if (pathname === "/admin/intake/upload") {
       const xFile = req.headers["x-filename"];
       const ct = req.headers["content-type"] ?? "";
       if (typeof xFile === "string" && xFile.trim()) {
+        const token = typeof req.headers["x-csrf-token"] === "string" ? req.headers["x-csrf-token"] : null;
+        verifyCsrfToken(stores, actor, token);
         const filename = decodeURIComponent(xFile.trim());
         const result = await saveUploadStream(stores, filename, req, actor);
         sendJson(res, 200, result);
@@ -388,6 +467,8 @@ export async function handleIntakeRoute(
     }
 
     const form = await readForm(req);
+    const token = (typeof req.headers["x-csrf-token"] === "string" ? req.headers["x-csrf-token"] : null) ?? form.get("_csrf");
+    verifyCsrfToken(stores, actor, token);
 
     if (pathname === "/admin/intake/capture") {
       const targetUrl = form.get("url")?.trim() ?? "";
@@ -419,7 +500,6 @@ export async function handleIntakeRoute(
         redirect(res, `/admin/intake?error=${encodeURIComponent("Select at least one reading to file in Zotero.")}`);
         return true;
       }
-      // Prepare any selected readings that aren't prepared yet before sending
       if (pathname === "/admin/intake/send") {
         fileReading(stores, { readings, actor });
       }
@@ -464,8 +544,13 @@ export async function handleIntakeRoute(
     return false;
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
+    const isCsrf = err instanceof ToolError && err.code === "csrf";
     if (pathname === "/admin/intake/upload" && req.headers["x-filename"]) {
-      sendJson(res, 400, { error: message });
+      sendJson(res, isCsrf ? 403 : 400, { error: message });
+      return true;
+    }
+    if (isCsrf) {
+      sendJson(res, 403, { error: message });
       return true;
     }
     redirect(res, `/admin/intake?error=${encodeURIComponent(message)}`);

@@ -300,6 +300,25 @@ export function fileReading(s: Stores, params: FileReadingParams) {
 
     let mintedKey: string | null = null;
     if (effective.citekeySource === "pinned") {
+      // Reject if an existing non-trashed Zotero item or another reading/pending filing already holds this citekey.
+      const inZotero = s.index
+        .prepare("SELECT key FROM zotero_items WHERE lower(citekey) = lower(?) AND trashed = 0 LIMIT 1")
+        .get(effective.citekey) as { key: string } | undefined;
+      if (inZotero) {
+        throw new ToolError(
+          `Pinned citekey "${effective.citekey}" is already used by Zotero item ${inZotero.key}. Choose a unique citekey with pin_citekey.`,
+          "citekey_conflict",
+        );
+      }
+      const otherPinned = s.data
+        .prepare("SELECT reading_uuid FROM citekeys WHERE lower(citekey) = lower(?) AND lower(reading_uuid) != lower(?) LIMIT 1")
+        .get(effective.citekey, reading.uuid) as { reading_uuid: string } | undefined;
+      if (otherPinned) {
+        throw new ToolError(
+          `Pinned citekey "${effective.citekey}" is already pinned to reading:${otherPinned.reading_uuid}.`,
+          "citekey_conflict",
+        );
+      }
       if (!reserveCitekey(s, effective.citekey, reading.uuid)) {
         throw new ToolError(`Pinned citekey "${effective.citekey}" is already reserved by another pending filing.`, "citekey_conflict");
       }

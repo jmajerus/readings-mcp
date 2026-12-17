@@ -1,6 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
 import {
-  constants as fsConstants,
   copyFileSync,
   createWriteStream,
   existsSync,
@@ -8,12 +7,13 @@ import {
   mkdirSync,
   readFileSync,
   readdirSync,
+  renameSync,
   rmSync,
   statSync,
   unlinkSync,
 } from "node:fs";
 import os from "node:os";
-import { basename, extname, join, relative } from "node:path";
+import { basename, dirname, extname, join, relative, resolve } from "node:path";
 import type { Readable } from "node:stream";
 import { getMeta, now, setMeta, type ReadingFormat } from "./db.js";
 import { detectFormat, ingestFile, ingestFileFromPath, sha256 } from "./files.js";
@@ -224,40 +224,63 @@ export function safeUploadFilename(raw: string): string {
 }
 
 /**
- * Places a completed temporary file into `dir` under a unique non-colliding filename without
- * overwriting existing files or leaving an empty placeholder behind: tries atomic `linkSync`
- * (which fails with EEXIST if the target exists) then removes `partPath`, falling back to
- * `copyFileSync(..., COPYFILE_EXCL)` / `renameSync` on filesystems that disallow hard links.
+ * Publishes a completed temporary file into `dir` under a unique non-colliding filename without
+ * ever exposing partial bytes to `scanUploads`:
+ * 1. Ensures the completed file lives at a hidden `.part` path inside `dir` (dot-files are
+ *    ignored by `walkSupported`), copying first if `partPath` is on another directory/filesystem.
+ * 2. Uses atomic kernel `linkSync(staged, dest)` + `unlinkSync(staged)` (retrying with ` (n)` on
+ *    `EEXIST`), so the destination appears complete in one operation and never overwrites.
+ * 3. Only on filesystems that disallow hard links (`EPERM`/`ENOTSUP`/`EOPNOTSUPP`), performs a
+ *    synchronous check + atomic same-directory `renameSync(staged, dest)` so partial bytes are
+ *    never visible and concurrent uploads in this process cannot interleave.
  */
 function placeAtomicallyInDir(dir: string, partPath: string, filename: string): string {
   const ext = extname(filename);
   const stem = filename.slice(0, filename.length - ext.length);
-  for (let n = 1; n < 10_000; n++) {
-    const target = n === 1 ? filename : `${stem} (${n})${ext}`;
-    const dest = join(dir, target);
-    try {
-      linkSync(partPath, dest);
-      unlinkSync(partPath);
-      return target;
-    } catch (err) {
-      const code = (err as NodeJS.ErrnoException).code;
-      if (code === "EEXIST") continue;
-      if (code === "EXDEV" || code === "EPERM" || code === "ENOTSUP" || code === "EOPNOTSUPP") {
-        // Fallback for SMB/FAT mounts that disallow hard links: atomic O_CREAT|O_EXCL copy so concurrent
-        // uploads never overwrite an existing file (retries with next suffix on EEXIST).
+  const sameDir = resolve(dirname(partPath)) === resolve(dir);
+  let staged = partPath;
+  let ownsStaged = false;
+
+  if (!sameDir) {
+    staged = join(dir, `.upload-${randomBytes(6).toString("hex")}.part`);
+    copyFileSync(partPath, staged);
+    ownsStaged = true;
+  }
+
+  try {
+    let hardLinksSupported = true;
+    for (let n = 1; n < 10_000; n++) {
+      const target = n === 1 ? filename : `${stem} (${n})${ext}`;
+      const dest = join(dir, target);
+      if (hardLinksSupported) {
         try {
-          copyFileSync(partPath, dest, fsConstants.COPYFILE_EXCL);
-          rmSync(partPath, { force: true });
+          linkSync(staged, dest);
+          unlinkSync(staged);
+          if (ownsStaged) rmSync(partPath, { force: true });
           return target;
-        } catch (copyErr) {
-          if ((copyErr as NodeJS.ErrnoException).code === "EEXIST") continue;
-          throw copyErr;
+        } catch (err) {
+          const code = (err as NodeJS.ErrnoException).code;
+          if (code === "EEXIST") continue;
+          if (code === "EPERM" || code === "ENOTSUP" || code === "EOPNOTSUPP") {
+            hardLinksSupported = false;
+            // Fall through to synchronous same-dir atomic rename for this candidate
+          } else {
+            throw err;
+          }
         }
       }
-      throw err;
+      // Fallback for mounts without hard links: `staged` is already complete in `dir`, and this
+      // check+rename runs synchronously with no await in between.
+      if (existsSync(dest)) continue;
+      renameSync(staged, dest);
+      if (ownsStaged) rmSync(partPath, { force: true });
+      return target;
     }
+    throw new ToolError(`Could not allocate a unique filename for "${filename}" in ${dir}.`, "filename_collision");
+  } catch (err) {
+    if (ownsStaged) rmSync(staged, { force: true });
+    throw err;
   }
-  throw new ToolError(`Could not allocate a unique filename for "${filename}" in ${dir}.`, "filename_collision");
 }
 
 export interface SaveUploadResult {

@@ -7,7 +7,7 @@ import { captureUrl, fetchPinnedTarget, isPrivateIp, validatePublicUrl } from ".
 import { reserveCitekey } from "../src/citekeys.js";
 import { dismissIntake, fileReading, filingIdent, intakeWorklist } from "../src/filing.js";
 import { stopPdfWorkers } from "../src/pdf.js";
-import { citePassage, resolveReading } from "../src/readings.js";
+import { citePassage, pinCitekey, resolveReading } from "../src/readings.js";
 import { createHttpServer } from "../src/server.js";
 import { scanUploads } from "../src/uploads.js";
 import { ADDED_KEY, markSent, sendPrepared, setZoteroConnector } from "../src/zoteroMcp.js";
@@ -163,6 +163,25 @@ describe("Stage 2: SSRF-safe URL capture", () => {
       expect(redirDupCanonical.deduplicated).toBe(true);
       expect(redirDupCanonical.key).toBe(redir1.key);
 
+      // HTML <link rel="canonical"> takes precedence over fetched URL with tracking params
+      env.stores.fetchFn = async () =>
+        new Response(
+          `<!doctype html><html><head><title>Tracked Essay</title><link rel="canonical" href="https://example.org/clean-canonical" /></head><body><article><h1>Tracked Essay</h1><p>A long enough body paragraph so Readability extracts full clean text and honors the rel=canonical URL declared in the document head.</p></article></body></html>`,
+          { status: 200, headers: { "content-type": "text/html; charset=utf-8" } },
+        );
+      const tracked = await captureUrl(env.stores, {
+        url: "https://example.org/clean-canonical?utm_source=newsletter",
+        resolver: publicResolver,
+      });
+      expect(tracked.deduplicated).toBe(false);
+      expect(tracked.url).toBe("https://example.org/clean-canonical");
+      const trackedDupClean = await captureUrl(env.stores, {
+        url: "https://example.org/clean-canonical",
+        resolver: publicResolver,
+      });
+      expect(trackedDupClean.deduplicated).toBe(true);
+      expect(trackedDupClean.key).toBe(tracked.key);
+
       // Restore paywall/js-shell mock
       env.stores.fetchFn = async (input) => {
         const u = String(input);
@@ -261,6 +280,16 @@ Linen thread holds signatures square under repeated opening.
       const forceReprep = fileReading(env.stores, { readings: [keys[2]], force: true });
       expect(forceReprep.readings[0].citekey).toBe("doe2025notesc");
 
+      // A pinned citekey that collides with an existing Zotero item must be rejected before preparing
+      env.stores.index.prepare(
+        "INSERT INTO zotero_items (key, version, item_type, title, creators, citekey, trashed, data) VALUES ('EXIST999', 1, 'webpage', 'Existing', '[]', 'takenInZotero2025', 0, '{}')",
+      ).run();
+      pinCitekey(env.stores, { reading: keys[2], citekey: "takenInZotero2025" });
+      expect(() => fileReading(env.stores, { readings: [keys[2]], force: true })).toThrow(/already used by Zotero item EXIST999/);
+      pinCitekey(env.stores, { reading: keys[2], clear: true });
+      // Re-prepare keys[2] cleanly so the sendPrepared test below runs with doe2025notesc
+      fileReading(env.stores, { readings: [keys[2]], force: true });
+
       const firstCalls = prep.batch[0].calls;
       expect(firstCalls.map((c) => c.tool)).toEqual(["zotero_add_item", "zotero_batch_update", "zotero_update_item"]);
       expect(firstCalls[0].arguments.source_type).toBe("csl_json");
@@ -343,10 +372,25 @@ Linen thread holds signatures square under repeated opening.
         const html = await page.text();
         expect(html).toContain("readings-mcp · Intake");
         expect(html).toContain("Capture web URL");
+        const csrfMatch = /name="_csrf"\s+value="([a-f0-9]{64})"/i.exec(html);
+        expect(csrfMatch).not.toBeNull();
+        const csrf = csrfMatch![1];
+
+        // POST without CSRF token is rejected with 403
+        const noCsrf = await fetch(`${baseUrl}/admin/intake/upload`, {
+          method: "POST",
+          headers: { "x-filename": encodeURIComponent("blocked.md"), "content-type": "text/markdown" },
+          body: "# Blocked\n\nShould not upload without CSRF.",
+        });
+        expect(noCsrf.status).toBe(403);
 
         const up1 = await fetch(`${baseUrl}/admin/intake/upload`, {
           method: "POST",
-          headers: { "x-filename": encodeURIComponent("browser-drop.md"), "content-type": "text/markdown" },
+          headers: {
+            "x-filename": encodeURIComponent("browser-drop.md"),
+            "x-csrf-token": csrf,
+            "content-type": "text/markdown",
+          },
           body: "# Dropped from Browser\n\nA freshly uploaded note.",
         });
         expect(up1.status).toBe(200);
@@ -358,7 +402,11 @@ Linen thread holds signatures square under repeated opening.
         // Second distinct file with the SAME filename gets " (2)" atomically without EEXIST!
         const up2 = await fetch(`${baseUrl}/admin/intake/upload`, {
           method: "POST",
-          headers: { "x-filename": encodeURIComponent("browser-drop.md"), "content-type": "text/markdown" },
+          headers: {
+            "x-filename": encodeURIComponent("browser-drop.md"),
+            "x-csrf-token": csrf,
+            "content-type": "text/markdown",
+          },
           body: "# Second Drop\n\nDifferent bytes with the same filename.",
         });
         expect(up2.status).toBe(200);
@@ -366,9 +414,12 @@ Linen thread holds signatures square under repeated opening.
         expect(up2Json.path).toBe("browser-drop (2).md");
         expect(up2Json.title).toBe("Second Drop");
 
-        // Streaming multipart/form-data upload fallback (no JS)
+        // Streaming multipart/form-data upload fallback (no JS) with `_csrf` field preceding file part
         const boundary = "----ReadingsTestBoundary7MA4YWxkTrZu0gW";
         const multipartBody =
+          `--${boundary}\r\n` +
+          `Content-Disposition: form-data; name="_csrf"\r\n\r\n` +
+          `${csrf}\r\n` +
           `--${boundary}\r\n` +
           `Content-Disposition: form-data; name="file"; filename="form-note.md"\r\n` +
           `Content-Type: text/markdown\r\n\r\n` +
