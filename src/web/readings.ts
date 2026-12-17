@@ -21,7 +21,7 @@ import {
   pinPageLabels,
   resolveReading,
 } from "../readings.js";
-import { preparedCalls } from "../zoteroMcp.js";
+import { preparedCalls, sendState } from "../zoteroMcp.js";
 import {
   badge,
   cspWithScript,
@@ -97,7 +97,7 @@ function renderReadingsList(stores: Stores, url: URL, actor: string): string {
     const expr = buildFtsQuery(q);
     if (expr) {
       const uuids = stores.index
-        .prepare("SELECT DISTINCT reading_uuid FROM passages WHERE passages MATCH ? LIMIT 500")
+        .prepare("SELECT DISTINCT reading_uuid FROM passages WHERE passages MATCH ?")
         .pluck()
         .all(expr) as string[];
       ftsHits = new Set(uuids.map((u) => u.toLowerCase()));
@@ -217,7 +217,7 @@ function renderReadingsList(stores: Stores, url: URL, actor: string): string {
     ${filterBar}
     <div class="scroll">
       <table>
-        <thead><tr><th>Reading</th><th>Format</th><th class="num">Size</th><th>Labels</th><th>Zotero</th><th></th></tr></thead>
+        <thead><tr><th>Reading</th><th>Format</th><th class="num">Pages</th><th>Labels</th><th>Zotero</th><th></th></tr></thead>
         <tbody>${tableRows}</tbody>
       </table>
     </div>
@@ -699,8 +699,15 @@ export async function handleReadingsRoute(
         const ts = now();
         stores.data.transaction(() => {
           const fRow = stores.data
-            .prepare("SELECT status, detail FROM intake WHERE ident = ?")
-            .get(filingIdent(resolved.reading.uuid)) as { status: string; detail: string | null } | undefined;
+            .prepare("SELECT status, detail, updated_at FROM intake WHERE ident = ?")
+            .get(filingIdent(resolved.reading.uuid)) as { status: string; detail: string | null; updated_at: string } | undefined;
+          const send = fRow ? sendState(fRow) : null;
+          if (send === "sending") {
+            throw new ToolError("Cannot archive while a Zotero filing is currently in progress; wait for it to finish first.", "filing_in_flight");
+          }
+          if (send === "stalled") {
+            throw new ToolError("Cannot archive while a Zotero filing is stalled; resolve it on /admin/intake (retry or mark sent) first.", "filing_stalled");
+          }
           if (fRow?.status === "prepared") {
             const prevKey = preparedCalls(fRow.detail).citekey;
             if (prevKey) releaseCitekey(stores, prevKey);

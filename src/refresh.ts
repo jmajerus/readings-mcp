@@ -15,6 +15,7 @@ export interface RefreshSummary {
 }
 
 let inFlight: Promise<RefreshSummary> | null = null;
+let queuedForce: Promise<RefreshSummary> | null = null;
 
 /**
  * Runs one full refresh pass:
@@ -22,12 +23,17 @@ let inFlight: Promise<RefreshSummary> | null = null;
  * 2. Scans `READINGS_UPLOAD_DIR` and auto-ingests any settled new files.
  * 3. Indexes all active readings whose files or extractor versions changed.
  * 4. Logs the run in `refresh_runs`.
+ *
+ * Non-forced calls coalesce onto any in-flight refresh. Forced calls serialize behind
+ * any active refresh (coalescing redundant queued forced calls) so two refresh passes
+ * never mutate SQLite or index state concurrently.
  */
 export async function refresh(
   stores: Stores,
   options: { trigger?: string; force?: boolean; skipZotero?: boolean; skipUploads?: boolean } = {},
 ): Promise<RefreshSummary> {
-  if (inFlight && !options.force) return inFlight;
+  if (!options.force && inFlight) return inFlight;
+  if (options.force && queuedForce) return queuedForce;
 
   const run = async (): Promise<RefreshSummary> => {
     const trigger = options.trigger ?? "manual";
@@ -97,10 +103,18 @@ export async function refresh(
     return { trigger, started_at: startedAt, finished_at: finishedAt, ms, zotero, uploads, index };
   };
 
-  const promise = run().finally(() => {
+  const prev = inFlight;
+  let promise!: Promise<RefreshSummary>;
+  promise = (async (): Promise<RefreshSummary> => {
+    if (prev) await prev.catch(() => undefined);
+    if (queuedForce === promise) queuedForce = null;
+    return run();
+  })().finally(() => {
     if (inFlight === promise) inFlight = null;
+    if (queuedForce === promise) queuedForce = null;
   });
   inFlight = promise;
+  if (options.force && prev) queuedForce = promise;
   return promise;
 }
 
