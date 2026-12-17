@@ -210,7 +210,8 @@ describe("Stage 4: Paperless-ngx scan intake & shelf-book excerpt workflow", () 
         archive_serial_number: null,
         archived_file_name: "104-bad.pdf",
         tags: [7],
-        pdfBytes: Buffer.from("not-a-pdf-yet", "utf8"),
+        // Even an HTML error page that mentions "%PDF-" in its body must be rejected as non-PDF
+        pdfBytes: Buffer.from("<html><body>Error: expected %PDF-1.4 archive</body></html>", "utf8"),
       },
       {
         id: 999,
@@ -406,24 +407,32 @@ describe("Stage 4: Paperless-ngx scan intake & shelf-book excerpt workflow", () 
       });
       expect(blocked.status).toBe(403);
 
-      // 3b. Invalid page_label fails upfront without partially mutating coverage or Zotero links
-      const badLabel = await fetch(`${baseUrl}/admin/intake/excerpt`, {
-        method: "POST",
-        redirect: "manual",
-        headers: sameOriginHeaders,
-        body: new URLSearchParams({
-          reading: scanUuid,
-          excerpt_range: "chap. 4",
-          zotero_key: "BOOK1848",
-          file_page: "1",
-          page_label: "not-a-label",
-        }).toString(),
-      });
-      expect(badLabel.status).toBe(303);
-      expect(badLabel.headers.get("location")).toContain("error=");
-      const unchanged = resolveReading(env.stores, scanUuid);
-      expect(unchanged.reading.coverage).toBe("full");
-      expect(unchanged.effective.links).toHaveLength(0);
+      // 3b. Invalid page_label and invalid/non-book/trashed parent Zotero keys fail upfront without mutating
+      env.stores.index
+        .prepare(
+          "INSERT INTO zotero_items (key, version, item_type, title, creators, year, citekey, trashed, data) VALUES ('ART12345', 1, 'magazineArticle', 'Some Article', '[]', 2024, 'art2024', 0, '{}'), ('TRASH001', 1, 'book', 'Trashed Book', '[]', 2020, 'trash2020', 1, '{}')",
+        )
+        .run();
+
+      const badBodies: Record<string, string>[] = [
+        { reading: scanUuid, excerpt_range: "chap. 4", zotero_key: "BOOK1848", file_page: "1", page_label: "not-a-label" },
+        { reading: scanUuid, excerpt_range: "chap. 4", zotero_key: "NOEXIST1" },
+        { reading: scanUuid, excerpt_range: "chap. 4", zotero_key: "ART12345" },
+        { reading: scanUuid, excerpt_range: "chap. 4", zotero_key: "TRASH001" },
+      ];
+      for (const badBody of badBodies) {
+        const badRes = await fetch(`${baseUrl}/admin/intake/excerpt`, {
+          method: "POST",
+          redirect: "manual",
+          headers: sameOriginHeaders,
+          body: new URLSearchParams(badBody).toString(),
+        });
+        expect(badRes.status).toBe(303);
+        expect(badRes.headers.get("location")).toContain("error=");
+        const unchanged = resolveReading(env.stores, scanUuid);
+        expect(unchanged.reading.coverage).toBe("full");
+        expect(unchanged.effective.links).toHaveLength(0);
+      }
 
       // 4. One-step excerpt setup: sets coverage='excerpt', links parent book, pins printed page 82, clears review
       const res = await fetch(`${baseUrl}/admin/intake/excerpt`, {
@@ -460,6 +469,91 @@ describe("Stage 4: Paperless-ngx scan intake & shelf-book excerpt workflow", () 
       const wlAfter = intakeWorklist(env.stores, { source_kind: "paperless" });
       expect(wlAfter.counts.review).toBe(0);
       expect(wlAfter.readings).toHaveLength(0);
+    } finally {
+      await new Promise<void>((r) => srv.close(() => r()));
+      env.cleanup();
+    }
+  });
+
+  it("rejects pagination that drops filter params or loops, preserves cache, and counts global Paperless errors in refresh_runs and /admin/sync", async () => {
+    const env = makeTestEnv();
+    env.stores.config.paperless = {
+      url: "http://paperless.test",
+      token: "tok",
+      tag: "reading",
+    };
+
+    // Seed a cached paperless_docs row to verify error paths never prune the cache
+    env.stores.index
+      .prepare(
+        "INSERT INTO paperless_docs (paperless_id, title, tags, checked_at) VALUES (55, 'Cached Scan', '[\"reading\"]', '2026-12-17T00:00:00Z')",
+      )
+      .run();
+
+    // 1. Pagination `next` drops required `tags__id__all=7` filter -> must error and never fetch page 2
+    let page2Fetched = false;
+    env.stores.fetchFn = (async (input: string | URL | Request) => {
+      const u = new URL(typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url);
+      if (u.pathname === "/api/tags/") return Response.json({ results: [{ id: 7, name: "reading" }], next: null });
+      if (u.pathname === "/api/document_types/") return Response.json({ results: [], next: null });
+      if (u.pathname === "/api/correspondents/") return Response.json({ results: [], next: null });
+      if (u.pathname === "/api/documents/") {
+        if (u.searchParams.get("page") === "2") page2Fetched = true;
+        return Response.json({
+          results: [],
+          next: "http://paperless.test/api/documents/?page=2",
+        });
+      }
+      return new Response("Not found", { status: 404 });
+    }) as typeof fetch;
+
+    const dropped = await pollPaperless(env.stores, { skipIndex: true });
+    expect(dropped.error).toContain("dropped or altered required filter");
+    expect(page2Fetched).toBe(false);
+    expect(env.stores.index.prepare("SELECT COUNT(*) FROM paperless_docs WHERE paperless_id = 55").pluck().get()).toBe(1);
+
+    // 2. Pagination loop (`next` repeats current URL) -> must error and preserve cache
+    env.stores.fetchFn = (async (input: string | URL | Request) => {
+      const u = new URL(typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url);
+      if (u.pathname === "/api/tags/") return Response.json({ results: [{ id: 7, name: "reading" }], next: null });
+      if (u.pathname === "/api/document_types/") return Response.json({ results: [], next: null });
+      if (u.pathname === "/api/correspondents/") return Response.json({ results: [], next: null });
+      if (u.pathname === "/api/documents/") {
+        return Response.json({
+          results: [],
+          next: u.toString(),
+        });
+      }
+      return new Response("Not found", { status: 404 });
+    }) as typeof fetch;
+
+    const looped = await pollPaperless(env.stores, { skipIndex: true });
+    expect(looped.error).toContain("pagination loop");
+    expect(env.stores.index.prepare("SELECT COUNT(*) FROM paperless_docs WHERE paperless_id = 55").pluck().get()).toBe(1);
+
+    // 3. Global Paperless failure is counted in refresh_runs.failed and surfaced in POST /admin/sync redirect
+    const srv = createHttpServer(env.stores);
+    await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+    const { port } = srv.address() as AddressInfo;
+    const baseUrl = `http://127.0.0.1:${port}`;
+    try {
+      const syncRes = await fetch(`${baseUrl}/admin/sync`, {
+        method: "POST",
+        redirect: "manual",
+        headers: { origin: baseUrl, "content-type": "application/x-www-form-urlencoded" },
+        body: "",
+      });
+      expect(syncRes.status).toBe(303);
+      const loc = decodeURIComponent(syncRes.headers.get("location") ?? "");
+      expect(loc).toContain("errors 1");
+      expect(loc).toContain("error=");
+      expect(loc).toContain("pagination loop");
+
+      const runRow = env.stores.index
+        .prepare("SELECT failed, error FROM refresh_runs ORDER BY id DESC LIMIT 1")
+        .get() as { failed: number; error: string | null };
+      expect(runRow.failed).toBe(1);
+      expect(runRow.error).toContain("pagination loop");
     } finally {
       await new Promise<void>((r) => srv.close(() => r()));
       env.cleanup();

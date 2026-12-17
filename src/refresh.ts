@@ -10,6 +10,7 @@ export interface RefreshSummary {
   started_at: string;
   finished_at: string;
   ms: number;
+  failed: number;
   zotero: ZoteroSyncSummary | { skipped: true; error?: string };
   uploads: UploadScanSummary;
   paperless: PaperlessPollSummary;
@@ -104,6 +105,13 @@ export async function refresh(
     const finishedAt = now();
     const ms = Date.now() - t0;
     const zoteroFetched = "upserted" in zotero ? zotero.upserted : 0;
+    const failed =
+      index.errors.length +
+      uploads.errors.length +
+      paperless.errors.length +
+      (zoteroError ? 1 : 0) +
+      (uploads.error ? 1 : 0) +
+      (paperless.error ? 1 : 0);
 
     stores.index.prepare(`
       INSERT INTO refresh_runs (trigger, started_at, finished_at, ms, zotero_fetched, indexed, ingested, failed, error, log)
@@ -116,12 +124,12 @@ export async function refresh(
       zoteroFetched,
       index.indexed,
       uploads.ingested + paperless.ingested,
-      index.errors.length + uploads.errors.length + paperless.errors.length,
+      failed,
       zoteroError ?? uploads.error ?? paperless.error ?? null,
       logs.join("\n"),
     );
 
-    return { trigger, started_at: startedAt, finished_at: finishedAt, ms, zotero, uploads, paperless, index };
+    return { trigger, started_at: startedAt, finished_at: finishedAt, ms, failed, zotero, uploads, paperless, index };
   };
 
   const prev = inFlight;

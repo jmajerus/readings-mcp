@@ -375,9 +375,15 @@ export async function handleOpsRoute(
     const force = form.get("force") === "1";
     const summary = await refresh(stores, { trigger: "admin", force });
     const ingested = summary.uploads.ingested + summary.paperless.ingested;
-    const errs = summary.index.errors.length + summary.uploads.errors.length + summary.paperless.errors.length;
-    const msg = `Refresh complete in ${summary.ms}ms (indexed ${summary.index.indexed}, ingested ${ingested}, errors ${errs}).`;
-    redirect(res, `/admin/sync?notice=${encodeURIComponent(msg)}`);
+    const msg = `Refresh complete in ${summary.ms}ms (indexed ${summary.index.indexed}, ingested ${ingested}, errors ${summary.failed}).`;
+    const globalErr =
+      ("error" in summary.zotero ? summary.zotero.error : undefined) ??
+      summary.uploads.error ??
+      summary.paperless.error;
+    const qs = globalErr
+      ? `notice=${encodeURIComponent(msg)}&error=${encodeURIComponent(globalErr)}`
+      : `notice=${encodeURIComponent(msg)}`;
+    redirect(res, `/admin/sync?${qs}`);
     return true;
   }
   if (pathname === "/admin/changes" && method === "GET") {

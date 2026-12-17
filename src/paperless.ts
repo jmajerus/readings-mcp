@@ -73,9 +73,25 @@ interface PaperlessDocument {
  * (keeping only `pathname + search`) so an upstream proxy scheme/host mismatch works reliably
  * and the API token can never be forwarded to a third-party host.
  */
-function resolveNextUrl(baseUrl: string, currentUrl: string, nextUrl: string): string {
+function resolveNextUrl(
+  baseUrl: string,
+  currentUrl: string,
+  nextUrl: string,
+  expectedPath: string,
+  requiredParams?: Record<string, string>,
+): string {
   const base = new URL(baseUrl);
   const parsed = new URL(nextUrl, currentUrl);
+  if (parsed.pathname !== expectedPath) {
+    throw new Error(`Paperless pagination redirected to unexpected path "${parsed.pathname}" (expected "${expectedPath}").`);
+  }
+  if (requiredParams) {
+    for (const [k, v] of Object.entries(requiredParams)) {
+      if (parsed.searchParams.get(k) !== v) {
+        throw new Error(`Paperless pagination dropped or altered required filter "${k}=${v}" — refusing unfiltered page.`);
+      }
+    }
+  }
   return `${base.origin}${parsed.pathname}${parsed.search}`;
 }
 
@@ -105,19 +121,27 @@ async function fetchAllPages<T>(
   baseUrl: string,
   pathAndQuery: string,
   token: string,
+  requiredParams?: Record<string, string>,
 ): Promise<T[]> {
   const out: T[] = [];
   const visited = new Set<string>();
-  let nextUrl: string | null = `${baseUrl}${pathAndQuery}`;
+  const initialUrl = `${baseUrl}${pathAndQuery}`;
+  const expectedPath = new URL(initialUrl).pathname;
+  let nextUrl: string | null = initialUrl;
   for (let page = 0; page < MAX_PAGES && nextUrl; page++) {
-    if (visited.has(nextUrl)) break;
+    if (visited.has(nextUrl)) {
+      throw new Error(`Paperless pagination loop detected on ${pathAndQuery}`);
+    }
     visited.add(nextUrl);
     const currentUrl: string = nextUrl;
     const data: PaperlessListResponse<T> = await fetchJson<PaperlessListResponse<T>>(fetchFn, currentUrl, token);
     if (Array.isArray(data.results)) out.push(...data.results);
-    nextUrl = data.next ? resolveNextUrl(baseUrl, currentUrl, data.next) : null;
+    nextUrl = data.next ? resolveNextUrl(baseUrl, currentUrl, data.next, expectedPath, requiredParams) : null;
   }
-  if (nextUrl && !visited.has(nextUrl)) {
+  if (nextUrl) {
+    if (visited.has(nextUrl)) {
+      throw new Error(`Paperless pagination loop detected on ${pathAndQuery}`);
+    }
     throw new Error(`Paperless pagination exceeded ${MAX_PAGES} pages on ${pathAndQuery}`);
   }
   return out;
@@ -177,9 +201,13 @@ async function downloadArchivedPdf(
 }
 
 function isPdfBytes(buf: Buffer): boolean {
-  // Allow leading whitespace or BOM before %PDF- header (occasionally seen in OCR wrappers)
-  const head = buf.subarray(0, Math.min(buf.length, 1024)).toString("latin1");
-  return head.includes("%PDF-");
+  // Accept only an optional UTF-8 BOM and/or leading ASCII whitespace immediately before %PDF-.
+  let i = 0;
+  if (buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf) i = 3;
+  while (i < buf.length && i < 64 && (buf[i] === 0x20 || buf[i] === 0x09 || buf[i] === 0x0a || buf[i] === 0x0d)) {
+    i += 1;
+  }
+  return buf.subarray(i, i + 5).toString("latin1") === "%PDF-";
 }
 
 function parseIsoDate(raw: string | null | undefined): { date: string | null; year: number | null } {
@@ -251,6 +279,8 @@ export async function pollPaperless(
   let tagMap: Map<number, string>;
   let docTypeMap: Map<number, string>;
   let corrMap: Map<number, string>;
+  let requiredTagId: number | null = null;
+  let requiredDocTypeId: number | null = null;
   let docs: PaperlessDocument[];
 
   try {
@@ -264,13 +294,16 @@ export async function pollPaperless(
     corrMap = new Map(correspondents.map((c) => [c.id, c.name]));
 
     const query = new URLSearchParams({ page_size: "100" });
+    const requiredParams: Record<string, string> = {};
     if (cfg.tag?.trim()) {
       const target = cfg.tag.trim().toLowerCase();
       const match = tags.find((t) => t.name.trim().toLowerCase() === target);
       if (!match) {
         return fail(`Paperless tag "${cfg.tag}" not found — refusing to poll unfiltered documents.`);
       }
+      requiredTagId = match.id;
       query.set("tags__id__all", String(match.id));
+      requiredParams.tags__id__all = String(match.id);
     }
     if (cfg.docType?.trim()) {
       const target = cfg.docType.trim().toLowerCase();
@@ -278,10 +311,24 @@ export async function pollPaperless(
       if (!match) {
         return fail(`Paperless document type "${cfg.docType}" not found — refusing to poll unfiltered documents.`);
       }
+      requiredDocTypeId = match.id;
       query.set("document_type__id", String(match.id));
+      requiredParams.document_type__id = String(match.id);
     }
 
-    docs = await fetchAllPages<PaperlessDocument>(fetchFn, baseUrl, `/api/documents/?${query.toString()}`, cfg.token);
+    const rawDocs = await fetchAllPages<PaperlessDocument>(
+      fetchFn,
+      baseUrl,
+      `/api/documents/?${query.toString()}`,
+      cfg.token,
+      requiredParams,
+    );
+    // Defense-in-depth: also enforce tag/doc-type filter client-side on every returned document.
+    docs = rawDocs.filter((d) => {
+      if (requiredTagId !== null && !(d.tags ?? []).includes(requiredTagId)) return false;
+      if (requiredDocTypeId !== null && d.document_type !== requiredDocTypeId) return false;
+      return true;
+    });
   } catch (err) {
     return fail(err instanceof Error ? err.message : String(err));
   }

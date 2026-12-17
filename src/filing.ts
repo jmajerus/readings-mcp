@@ -439,6 +439,26 @@ export function configureExcerpt(s: Stores, params: ConfigureExcerptParams) {
   if (rawKey && !/^[A-Z0-9]{8}$/.test(rawKey)) {
     throw new ToolError(`Invalid Zotero item key "${rawKey}" (expected an 8-character key).`, "invalid_zotero_key");
   }
+  if (rawKey) {
+    const book = s.index
+      .prepare("SELECT key, item_type, trashed FROM zotero_items WHERE key = ?")
+      .get(rawKey) as { key: string; item_type: string; trashed: number } | undefined;
+    if (!book) {
+      throw new ToolError(
+        `Zotero item "${rawKey}" was not found in the local Zotero mirror. Sync Zotero first if it was recently added.`,
+        "zotero_item_not_found",
+      );
+    }
+    if (book.trashed) {
+      throw new ToolError(`Zotero item "${rawKey}" is in the Zotero trash.`, "zotero_item_trashed");
+    }
+    if (book.item_type !== "book") {
+      throw new ToolError(
+        `Zotero item "${rawKey}" is a "${book.item_type}", not a shelf "book". Link non-book items from the reading detail page instead.`,
+        "not_a_book",
+      );
+    }
+  }
   const cleanRange = params.excerpt_range?.trim() || null;
   const cleanLabel = params.page_label?.trim() || null;
   const filePage = params.file_page ?? 1;
