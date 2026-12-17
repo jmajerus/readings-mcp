@@ -111,8 +111,8 @@ export function createHttpServer(
         }
 
         if (pathname === "/api/csl" && method === "GET") {
-          const key = url.searchParams.get("key")?.trim();
-          if (!key) return sendJson(res, 400, { error: "Missing ?key= parameter." });
+          const key = (url.searchParams.get("reading") ?? url.searchParams.get("key"))?.trim();
+          if (!key) return sendJson(res, 400, { error: "Missing ?reading= parameter." });
           try {
             const answer = await cslAnswer(stores, key);
             return sendJson(res, 200, answer);

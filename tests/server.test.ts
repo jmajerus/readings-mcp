@@ -74,6 +74,9 @@ Public libraries welcome everyone without requiring a purchase.
       expect(cslBody.item.title).toBe("Public Libraries and Quiet Spaces");
       expect(cslBody.item.note).toContain(ing.key);
 
+      const cslByReading = await fetch(`${srv.baseUrl}/api/csl?reading=${encodeURIComponent(ing.key)}`);
+      expect(cslByReading.status).toBe(200);
+
       const csl404 = await fetch(`${srv.baseUrl}/api/csl?key=nonexistent`);
       expect(csl404.status).toBe(404);
 
