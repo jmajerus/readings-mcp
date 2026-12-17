@@ -295,6 +295,27 @@ describe("Stage 4: Paperless-ngx scan intake & shelf-book excerpt workflow", () 
       expect(wl.paperless_errors).toHaveLength(1);
       expect(readingsStatus(env.stores).paperless.docs_total).toBe(4);
 
+      // Verify refresh_runs persisted per-doc error text (so /admin/sync does not show green ok)
+      const firstRun = env.stores.index
+        .prepare("SELECT failed, error FROM refresh_runs ORDER BY id DESC LIMIT 1")
+        .get() as { failed: number; error: string | null };
+      expect(firstRun.failed).toBe(1);
+      expect(firstRun.error).toContain("paperless:104");
+
+      // Verify /admin/health and /admin/sync surface the per-document Paperless failure
+      const diagSrv = createHttpServer(env.stores);
+      await new Promise<void>((r) => diagSrv.listen(0, "127.0.0.1", r));
+      try {
+        const diagPort = (diagSrv.address() as AddressInfo).port;
+        const hHtml = await (await fetch(`http://127.0.0.1:${diagPort}/admin/health`)).text();
+        expect(hHtml).toContain("1 scan error(s)");
+        expect(hHtml).toContain("1 error(s)");
+        const sHtml = await (await fetch(`http://127.0.0.1:${diagPort}/admin/sync`)).text();
+        expect(sHtml).toContain("paperless:104");
+      } finally {
+        await new Promise<void>((r) => diagSrv.close(() => r()));
+      }
+
       // 2. Re-poll is idempotent: docs 101, 102, 103 are NOT re-downloaded; only failed doc 104 retries
       mock.downloads.length = 0;
       const repoll = await pollPaperless(env.stores, { skipIndex: true });
@@ -302,8 +323,9 @@ describe("Stage 4: Paperless-ngx scan intake & shelf-book excerpt workflow", () 
       expect(repoll.ingested).toBe(0);
       expect(mock.downloads).toEqual([104]);
 
-      // 3. Simulate index.db wipe (clear paperless_docs) + archive doc 101 -> still NOT re-downloaded or resurrected!
-      env.stores.data.prepare("UPDATE readings SET status = 'archived' WHERE uuid = ?").run(doc101Uuid);
+      // 3. Simulate index.db wipe (clear paperless_docs) + archive BOTH doc 101 (paperless) AND
+      // existingManual (CLI reading that doc 103 SHA-deduplicated onto) -> neither is re-downloaded or resurrected!
+      env.stores.data.prepare("UPDATE readings SET status = 'archived' WHERE uuid IN (?, ?)").run(doc101Uuid, existingManual.uuid);
       env.stores.index.prepare("DELETE FROM paperless_docs").run();
       // Remove doc 104 from Paperless filter to verify pruning too
       docs.splice(
@@ -312,14 +334,15 @@ describe("Stage 4: Paperless-ngx scan intake & shelf-book excerpt workflow", () 
       );
       mock.downloads.length = 0;
       const afterWipe = await pollPaperless(env.stores, { skipIndex: true });
-      // 101 (archived in data.db) + 102 (active in data.db) skipped via source_ref; 103 deduplicates via SHA-256
-      expect(afterWipe.skipped).toBe(2);
-      expect(afterWipe.deduplicated).toBe(1);
+      // 101 (archived paperless), 102 (active paperless), and 103 (archived SHA-deduplicated via data.intake) all skipped!
+      expect(afterWipe.skipped).toBe(3);
+      expect(afterWipe.deduplicated).toBe(0);
       expect(afterWipe.ingested).toBe(0);
-      expect(mock.downloads).toEqual([103]);
-      // Doc 101 stays archived (never resurrected!)
-      const st101 = env.stores.data.prepare("SELECT status FROM readings WHERE uuid = ?").pluck().get(doc101Uuid);
-      expect(st101).toBe("archived");
+      expect(mock.downloads).toEqual([]);
+      // Neither 101 nor the deduplicated manual reading was resurrected
+      expect(env.stores.data.prepare("SELECT status FROM readings WHERE uuid = ?").pluck().get(doc101Uuid)).toBe("archived");
+      expect(env.stores.data.prepare("SELECT status FROM readings WHERE uuid = ?").pluck().get(existingManual.uuid)).toBe("archived");
+      expect(env.stores.data.prepare("SELECT COUNT(*) FROM readings WHERE status = 'active'").pluck().get()).toBe(1);
       // Doc 104 was pruned from paperless_docs
       expect(env.stores.index.prepare("SELECT COUNT(*) FROM paperless_docs WHERE paperless_id = 104").pluck().get()).toBe(0);
     } finally {

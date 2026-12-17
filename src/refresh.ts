@@ -113,6 +113,14 @@ export async function refresh(
       (uploads.error ? 1 : 0) +
       (paperless.error ? 1 : 0);
 
+    const firstError =
+      zoteroError ??
+      uploads.error ??
+      paperless.error ??
+      (uploads.errors[0] ? `upload ${uploads.errors[0].path}: ${uploads.errors[0].error}` : null) ??
+      (paperless.errors[0] ? `paperless:${paperless.errors[0].paperless_id}: ${paperless.errors[0].error}` : null) ??
+      (index.errors[0] ? `index ${index.errors[0].uuid}: ${index.errors[0].message}` : null);
+
     stores.index.prepare(`
       INSERT INTO refresh_runs (trigger, started_at, finished_at, ms, zotero_fetched, indexed, ingested, failed, error, log)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -125,7 +133,7 @@ export async function refresh(
       index.indexed,
       uploads.ingested + paperless.ingested,
       failed,
-      zoteroError ?? uploads.error ?? paperless.error ?? null,
+      firstError,
       logs.join("\n"),
     );
 

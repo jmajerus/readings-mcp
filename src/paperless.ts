@@ -225,12 +225,13 @@ function recordPaperlessIntake(
   readingUuid: string,
   title: string,
   detail: Record<string, unknown>,
+  status: "review" | "deduplicated",
   actor?: string | null,
 ): void {
   const ts = now();
   s.data.prepare(`
     INSERT INTO intake (ident, kind, input, status, reading_uuid, title, detail, updated_by, created_at, updated_at)
-    VALUES (?, 'paperless', ?, 'review', ?, ?, ?, ?, ?, ?)
+    VALUES (?, 'paperless', ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(ident) DO UPDATE SET
       reading_uuid = COALESCE(reading_uuid, excluded.reading_uuid),
       title = COALESCE(excluded.title, title),
@@ -239,6 +240,7 @@ function recordPaperlessIntake(
   `).run(
     `paperless:${docId}`,
     `paperless:${docId}`,
+    status,
     readingUuid,
     title,
     JSON.stringify(detail),
@@ -340,6 +342,21 @@ export async function pollPaperless(
     .prepare("SELECT uuid, status, source_ref FROM readings WHERE source_kind = 'paperless' AND source_ref IS NOT NULL")
     .all() as { uuid: string; status: string; source_ref: string }[]) {
     existingBySourceRef.set(row.source_ref.toLowerCase(), { uuid: row.uuid, status: row.status as ReadingRow["status"] });
+  }
+  // Also include durable paperless:<id> associations recorded in data.intake (including SHA-deduplicated
+  // scans linked to upload/CLI readings) so wiping index.db never re-downloads or resurrects archived scans.
+  for (const row of s.data
+    .prepare(
+      `SELECT i.ident, r.uuid, r.status
+       FROM intake i
+       JOIN readings r ON r.uuid = i.reading_uuid
+       WHERE i.kind = 'paperless' AND i.reading_uuid IS NOT NULL`,
+    )
+    .all() as { ident: string; uuid: string; status: string }[]) {
+    const key = row.ident.toLowerCase();
+    if (!existingBySourceRef.has(key)) {
+      existingBySourceRef.set(key, { uuid: row.uuid, status: row.status as ReadingRow["status"] });
+    }
   }
 
   const existingDocRows = new Map<number, { reading_uuid: string | null; checksum: string | null }>();
@@ -464,23 +481,18 @@ export async function pollPaperless(
       );
       existingBySourceRef.set(sourceRef, { uuid: ing.uuid, status: "active" });
 
+      const intakeDetail = {
+        paperless_id: doc.id,
+        correspondent,
+        document_type: docType,
+        tags: tagNames,
+        archive_serial_number: doc.archive_serial_number ?? null,
+      };
       if (ing.deduplicated) {
+        recordPaperlessIntake(s, doc.id, ing.uuid, title, intakeDetail, "deduplicated", options.actor ?? "paperless-poll");
         deduplicated += 1;
       } else {
-        recordPaperlessIntake(
-          s,
-          doc.id,
-          ing.uuid,
-          title,
-          {
-            paperless_id: doc.id,
-            correspondent,
-            document_type: docType,
-            tags: tagNames,
-            archive_serial_number: doc.archive_serial_number ?? null,
-          },
-          options.actor ?? "paperless-poll",
-        );
+        recordPaperlessIntake(s, doc.id, ing.uuid, title, intakeDetail, "review", options.actor ?? "paperless-poll");
         ingested += 1;
         newUuids.push(ing.uuid);
       }
