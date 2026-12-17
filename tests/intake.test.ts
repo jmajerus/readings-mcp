@@ -1,8 +1,10 @@
 import fs from "node:fs";
+import http from "node:http";
 import type { AddressInfo } from "node:net";
 import path from "node:path";
 import { afterAll, afterEach, describe, expect, it } from "vitest";
-import { captureUrl, isPrivateIp, validatePublicUrl } from "../src/capture.js";
+import { captureUrl, fetchPinnedTarget, isPrivateIp, validatePublicUrl } from "../src/capture.js";
+import { reserveCitekey } from "../src/citekeys.js";
 import { dismissIntake, fileReading, filingIdent, intakeWorklist } from "../src/filing.js";
 import { stopPdfWorkers } from "../src/pdf.js";
 import { citePassage, resolveReading } from "../src/readings.js";
@@ -22,21 +24,36 @@ afterAll(async () => {
 const publicResolver = async () => [{ address: "93.184.216.34" }];
 
 describe("Stage 2: SSRF-safe URL capture", () => {
-  it("blocks private IPs, LAN hostnames, non-HTTP schemes, DNS rebinding to RFC1918, and redirects to loopback", async () => {
+  it("blocks private IPs, all IPv6 IPv4-mapped/hex/NAT64/6to4 encodings, LAN hostnames, non-HTTP schemes, and redirects to loopback", async () => {
     expect(isPrivateIp("127.0.0.1")).toBe(true);
     expect(isPrivateIp("10.1.2.3")).toBe(true);
     expect(isPrivateIp("169.254.169.254")).toBe(true);
     expect(isPrivateIp("172.16.0.1")).toBe(true);
     expect(isPrivateIp("192.168.1.1")).toBe(true);
     expect(isPrivateIp("::1")).toBe(true);
+    expect(isPrivateIp("0:0:0:0:0:0:0:1")).toBe(true);
     expect(isPrivateIp("fc00::1")).toBe(true);
+    expect(isPrivateIp("fe80::1")).toBe(true);
+    // IPv4-mapped IPv6 in BOTH dotted AND hex forms
     expect(isPrivateIp("::ffff:127.0.0.1")).toBe(true);
+    expect(isPrivateIp("::ffff:7f00:1")).toBe(true);
+    expect(isPrivateIp("0:0:0:0:0:ffff:7f00:1")).toBe(true);
+    expect(isPrivateIp("::ffff:a00:1")).toBe(true); // 10.0.0.1
+    expect(isPrivateIp("::ffff:a9fe:a9fe")).toBe(true); // 169.254.169.254
+    // NAT64, 6to4, IPv4-compatible embedding loopback
+    expect(isPrivateIp("64:ff9b::7f00:1")).toBe(true);
+    expect(isPrivateIp("2002:7f00:1::1")).toBe(true);
+    expect(isPrivateIp("::7f00:1")).toBe(true);
+    // Public IPv4 and IPv6 pass
     expect(isPrivateIp("93.184.216.34")).toBe(false);
+    expect(isPrivateIp("::ffff:5db8:d822")).toBe(false); // 93.184.216.34
+    expect(isPrivateIp("2606:2800:220:1:248:1893:25c8:1946")).toBe(false);
 
     await expect(validatePublicUrl("file:///etc/passwd", publicResolver)).rejects.toThrow(/Only http/);
     await expect(validatePublicUrl("http://localhost:8000/health", publicResolver)).rejects.toThrow(/local\/LAN/);
     await expect(validatePublicUrl("http://holdings-mcp.localdomain:8000/api", publicResolver)).rejects.toThrow(/local\/LAN/);
     await expect(validatePublicUrl("http://169.254.169.254/latest/meta-data", publicResolver)).rejects.toThrow(/private IP/);
+    await expect(validatePublicUrl("http://[::ffff:7f00:1]:8000/health", publicResolver)).rejects.toThrow(/private IP/);
     await expect(
       validatePublicUrl("https://evil.example.org/rebind", async () => [{ address: "192.168.1.20" }]),
     ).rejects.toThrow(/non-public address/);
@@ -51,6 +68,30 @@ describe("Stage 2: SSRF-safe URL capture", () => {
       ).rejects.toThrow(/private IP/);
     } finally {
       env.cleanup();
+    }
+  });
+
+  it("pins HTTP socket connection strictly to the validated IP address without re-resolving DNS", async () => {
+    let seenHostHeader = "";
+    const srv = http.createServer((req, res) => {
+      seenHostHeader = req.headers.host ?? "";
+      res.writeHead(200, { "content-type": "text/plain" });
+      res.end("pinned-ok");
+    });
+    await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+    const { port } = srv.address() as AddressInfo;
+    try {
+      // Hostname `nonexistent.invalid` would fail DNS if re-resolved, proving socket uses pinned `127.0.0.1`.
+      const res = await fetchPinnedTarget({
+        url: new URL(`http://nonexistent.invalid:${port}/test`),
+        address: "127.0.0.1",
+        family: 4,
+      });
+      expect(res.status).toBe(200);
+      expect(Buffer.from(res.bytes).toString("utf8")).toBe("pinned-ok");
+      expect(seenHostHeader).toBe(`nonexistent.invalid:${port}`);
+    } finally {
+      await new Promise<void>((r) => srv.close(() => r()));
     }
   });
 
@@ -73,7 +114,12 @@ describe("Stage 2: SSRF-safe URL capture", () => {
       env.stores.fetchFn = async (input) => {
         const u = String(input);
         if (u.includes("paywalled")) return new Response("Forbidden", { status: 403 });
-        if (u.includes("js-shell")) return new Response("<!doctype html><html><body><div id='app'></div></body></html>", { status: 200, headers: { "content-type": "text/html" } });
+        if (u.includes("js-shell")) {
+          return new Response("<!doctype html><html><body><div id='app'></div></body></html>", {
+            status: 200,
+            headers: { "content-type": "text/html" },
+          });
+        }
         return new Response(articleHtml, { status: 200, headers: { "content-type": "text/html; charset=utf-8" } });
       };
 
@@ -84,7 +130,6 @@ describe("Stage 2: SSRF-safe URL capture", () => {
       expect(cap.year).toBe(2025);
       expect(cap.label_source).toBe("unpaginated");
 
-      // Immediately citable with section + para_num and null page_label
       const cited = await citePassage(env.stores, {
         reading: cap.key,
         quote: "keeping the raw HTML snapshot guarantees the words never drift away",
@@ -93,12 +138,10 @@ describe("Stage 2: SSRF-safe URL capture", () => {
       expect(cited.anchor.section).toContain("The Second Movement");
       expect(cited.anchor.para_num).toBe(2);
 
-      // Repeat URL deduplicates
       const dup = await captureUrl(env.stores, { url: "https://example.org/craftsmanship", resolver: publicResolver });
       expect(dup.deduplicated).toBe(true);
       expect(dup.key).toBe(cap.key);
 
-      // Paywall & empty JS shell fail clearly and record in failed_urls
       await expect(captureUrl(env.stores, { url: "https://example.org/paywalled", resolver: publicResolver })).rejects.toThrow(/SingleFile/);
       await expect(captureUrl(env.stores, { url: "https://example.org/js-shell", resolver: publicResolver })).rejects.toThrow(/SingleFile/);
 
@@ -112,7 +155,7 @@ describe("Stage 2: SSRF-safe URL capture", () => {
 });
 
 describe("Stage 2: upload-reading auto-ingest, Zotero filing, and /admin/intake", () => {
-  it("auto-ingests upload-reading drops untouched, deduplicates, prepares Zotero calls with unique citekeys, and executes via zotero-mcp", async () => {
+  it("auto-ingests upload drops untouched, handles citekey reservation conflicts, guards stalled adds, and streams browser uploads atomically", async () => {
     const env = makeTestEnv({ READINGS_ZOTERO_MCP_URL: "http://zotero-mcp.localdomain:8000/mcp" });
     const dropDir = path.join(env.dir, "upload-reading");
     fs.mkdirSync(dropDir, { recursive: true });
@@ -141,29 +184,41 @@ venue: Print Quarterly
 
 Stable humidity prevents foxing and brittle spines.
 `;
+      const md3 = `---
+title: Notes on Binding
+author: Jane Doe
+date: 2025-06-01
+venue: Print Quarterly
+---
+
+# Sewing
+
+Linen thread holds signatures square under repeated opening.
+`;
       fs.writeFileSync(path.join(dropDir, "rag-paper.md"), md1, "utf8");
       fs.writeFileSync(path.join(dropDir, "preservation.md"), md2, "utf8");
+      fs.writeFileSync(path.join(dropDir, "binding.md"), md3, "utf8");
 
       const scan = await scanUploads(env.stores, { skipSettle: true });
-      expect(scan.scanned).toBe(2);
-      expect(scan.ingested).toBe(2);
+      expect(scan.scanned).toBe(3);
+      expect(scan.ingested).toBe(3);
       expect(scan.errors).toEqual([]);
-      // Drop folder stays untouched for owner to clear
       expect(fs.existsSync(path.join(dropDir, "rag-paper.md"))).toBe(true);
 
       const wl = intakeWorklist(env.stores);
-      expect(wl.counts.unfiled).toBe(2);
-      expect(wl.counts.review).toBe(2);
+      expect(wl.counts.unfiled).toBe(3);
+      expect(wl.counts.review).toBe(3);
 
-      // Prepare filings for both: second should get an 'a' suffix if base citekeys collide (doe2025notes vs doe2025notesa)
+      // Simulate a pre-existing reservation by another reading on "doe2025notes" -> fileReading must skip it!
+      expect(reserveCitekey(env.stores, "doe2025notes", "00000000-0000-0000-0000-000000000000")).toBe(true);
+      expect(reserveCitekey(env.stores, "doe2025notes", "11111111-1111-1111-1111-111111111111")).toBe(false);
+
       const keys = wl.readings.map((r) => r.key);
       const prep = fileReading(env.stores, { readings: keys });
-      expect(prep.batch).toHaveLength(2);
+      expect(prep.batch).toHaveLength(3);
       const mintedKeys = prep.readings.map((r) => r.citekey as string);
-      expect(mintedKeys[0]).toBe("doe2025notes");
-      expect(mintedKeys[1]).toBe("doe2025notesa");
+      expect(mintedKeys).toEqual(["doe2025notesa", "doe2025notesb", "doe2025notesc"]);
 
-      // Verify exact zotero-mcp call contract (attach_mode: "none", csl_json, Reading-ID, citation_key when: "added")
       const firstCalls = prep.batch[0].calls;
       expect(firstCalls.map((c) => c.tool)).toEqual(["zotero_add_item", "zotero_batch_update", "zotero_update_item"]);
       expect(firstCalls[0].arguments.source_type).toBe("csl_json");
@@ -172,18 +227,27 @@ Stable humidity prevents foxing and brittle spines.
       expect((firstCalls[1].arguments.set_keys as Record<string, string>)["Reading-ID"]).toBe(keys[0]);
       expect(firstCalls[2].when).toBe("added");
 
-      // Mock zotero-mcp connector: first succeeds, second stalls after zotero_add_item
+      // Mock zotero-mcp connector:
+      // 1st succeeds cleanly, 2nd stalls after zotero_add_item returned key, 3rd returns unparseable zotero_add_item reply (may_have_added!)
       const recorded: { tool: string; args: Record<string, unknown> }[] = [];
-      let failNext = false;
+      let mode: "ok" | "fail-after-add" | "no-key" = "ok";
       setZoteroConnector(async () => ({
         async call(tool, args) {
           recorded.push({ tool, args });
-          if (failNext) throw new Error("network reset");
           if (tool === "zotero_add_item") {
             const idx = recorded.filter((r) => r.tool === "zotero_add_item").length;
-            if (idx === 2) failNext = true;
-            return idx === 1 ? "Added item. Item key: `ZOT00001`" : "Added item. Item key: `ZOT00002`";
+            if (idx === 1) {
+              mode = "ok";
+              return "Added item. Item key: `ZOT00001`";
+            }
+            if (idx === 2) {
+              mode = "fail-after-add";
+              return "Added item. Item key: `ZOT00002`";
+            }
+            mode = "no-key";
+            return "Added item (key missing from response)";
           }
+          if (mode === "fail-after-add") throw new Error("network reset");
           return "OK";
         },
         async close() {},
@@ -193,17 +257,32 @@ Stable humidity prevents foxing and brittle spines.
       const sent = await sendPrepared(env.stores, idents, "owner");
       expect(sent[0]).toMatchObject({ ok: true, item_key: "ZOT00001" });
       expect(sent[1]).toMatchObject({ ok: false, stalled: true, item_key: "ZOT00002" });
+      expect(sent[2]).toMatchObject({ ok: false, stalled: true, item_key: null });
 
-      // First reading is immediately linked to ZOT00001 in zotero_links!
       const resolved1 = resolveReading(env.stores, "ZOT00001");
       expect(resolved1.effective.key).toBe(keys[0]);
 
-      // Retry the stalled second reading: resumes at zotero_batch_update (does NOT re-call zotero_add_item!)
-      failNext = false;
-      const beforeRetryAdds = recorded.filter((r) => r.tool === "zotero_add_item").length;
-      const retried = await sendPrepared(env.stores, [idents[1]], "owner", { retry: true });
-      expect(retried[0]).toMatchObject({ ok: true, item_key: "ZOT00002" });
-      expect(recorded.filter((r) => r.tool === "zotero_add_item").length).toBe(beforeRetryAdds);
+      // Retry 2nd (item_key already known): resumes at zotero_batch_update without re-calling zotero_add_item
+      mode = "ok";
+      const addsBefore = recorded.filter((r) => r.tool === "zotero_add_item").length;
+      const retried2 = await sendPrepared(env.stores, [idents[1]], "owner", { retry: true });
+      expect(retried2[0]).toMatchObject({ ok: true, item_key: "ZOT00002" });
+      expect(recorded.filter((r) => r.tool === "zotero_add_item").length).toBe(addsBefore);
+
+      // Retry 3rd blindly (may_have_added = true): REFUSED to prevent duplicate Zotero item!
+      const blindRetry3 = await sendPrepared(env.stores, [idents[2]], "owner", { retry: true });
+      expect(blindRetry3[0]).toMatchObject({ ok: false, stalled: true });
+      expect(blindRetry3[0].error).toMatch(/may have already created an item/);
+      expect(recorded.filter((r) => r.tool === "zotero_add_item").length).toBe(addsBefore);
+
+      // Reconcile 3rd with the item key found in Zotero: skips zotero_add_item and completes cleanly!
+      const reconciled3 = await sendPrepared(env.stores, [idents[2]], "owner", {
+        retry: true,
+        reconcileItemKeys: { [idents[2]]: "ZOT00003" },
+      });
+      expect(reconciled3[0]).toMatchObject({ ok: true, item_key: "ZOT00003" });
+      expect(recorded.filter((r) => r.tool === "zotero_add_item").length).toBe(addsBefore);
+      expect(resolveReading(env.stores, "ZOT00003").effective.key).toBe(keys[2]);
 
       // Test markSent helper on a synthetic stalled row
       env.stores.data.prepare(
@@ -211,7 +290,7 @@ Stable humidity prevents foxing and brittle spines.
       ).run();
       expect(markSent(env.stores, ["file:deadbeef"], "owner")).toBe(1);
 
-      // Test /admin/intake GET and drag-and-drop POST /admin/intake/upload
+      // Test /admin/intake GET and streaming POST /admin/intake/upload (including filename collision handling!)
       const srv = createHttpServer(env.stores);
       await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
       const { port } = srv.address() as AddressInfo;
@@ -223,15 +302,27 @@ Stable humidity prevents foxing and brittle spines.
         expect(html).toContain("readings-mcp · Intake");
         expect(html).toContain("Capture web URL");
 
-        const up = await fetch(`${baseUrl}/admin/intake/upload`, {
+        const up1 = await fetch(`${baseUrl}/admin/intake/upload`, {
           method: "POST",
           headers: { "x-filename": encodeURIComponent("browser-drop.md"), "content-type": "text/markdown" },
           body: "# Dropped from Browser\n\nA freshly uploaded note.",
         });
-        expect(up.status).toBe(200);
-        const upJson = (await up.json()) as { key: string; title: string; deduplicated: boolean };
-        expect(upJson.deduplicated).toBe(false);
-        expect(upJson.title).toBe("Dropped from Browser");
+        expect(up1.status).toBe(200);
+        const up1Json = (await up1.json()) as { key: string; title: string; deduplicated: boolean; path: string };
+        expect(up1Json.deduplicated).toBe(false);
+        expect(up1Json.title).toBe("Dropped from Browser");
+        expect(up1Json.path).toBe("browser-drop.md");
+
+        // Second distinct file with the SAME filename gets " (2)" atomically without EEXIST!
+        const up2 = await fetch(`${baseUrl}/admin/intake/upload`, {
+          method: "POST",
+          headers: { "x-filename": encodeURIComponent("browser-drop.md"), "content-type": "text/markdown" },
+          body: "# Second Drop\n\nDifferent bytes with the same filename.",
+        });
+        expect(up2.status).toBe(200);
+        const up2Json = (await up2.json()) as { path: string; title: string };
+        expect(up2Json.path).toBe("browser-drop (2).md");
+        expect(up2Json.title).toBe("Second Drop");
       } finally {
         await new Promise<void>((r) => srv.close(() => r()));
       }

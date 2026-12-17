@@ -45,19 +45,37 @@ export function keysTaken(s: Stores): Set<string> {
   return taken;
 }
 
-/** Holds a citekey until Zotero sync indexes it (or 30 days elapse). False when held for a different reading. */
+/** Holds a citekey atomically until Zotero sync indexes it (or 30 days elapse). False when held for a different reading. */
 export function reserveCitekey(s: Stores, key: string, readingUuid: string | null = null, itemKey: string | null = null): boolean {
+  const inserted = s.data.prepare(
+    "INSERT OR IGNORE INTO citekey_reservations (citekey, reading_uuid, item_key, reserved_at) VALUES (?, ?, ?, ?)",
+  ).run(key, readingUuid, itemKey, now()).changes;
+  if (inserted > 0) return true;
   const held = s.data.prepare("SELECT reading_uuid, item_key FROM citekey_reservations WHERE citekey = ?").get(key) as
     | { reading_uuid: string | null; item_key: string | null }
     | undefined;
-  if (held) {
-    if (readingUuid && held.reading_uuid?.toLowerCase() === readingUuid.toLowerCase()) return true;
-    if (itemKey && held.item_key === itemKey) return true;
-    return false;
-  }
-  s.data.prepare("INSERT INTO citekey_reservations (citekey, reading_uuid, item_key, reserved_at) VALUES (?, ?, ?, ?)")
-    .run(key, readingUuid, itemKey, now());
-  return true;
+  if (!held) return false;
+  if (readingUuid && held.reading_uuid?.toLowerCase() === readingUuid.toLowerCase()) return true;
+  if (itemKey && held.item_key === itemKey) return true;
+  return false;
+}
+
+/** Atomically mints and reserves a unique citekey under a write transaction, retrying on reservation conflict. */
+export function mintAndReserveCitekey(
+  s: Stores,
+  csl: CitekeyCslItem,
+  readingUuid: string,
+  taken: Set<string> = keysTaken(s),
+): string | null {
+  return s.data.transaction(() => {
+    for (let attempt = 0; attempt < 28; attempt++) {
+      const candidate = mintCitekey(s, csl, taken);
+      if (!candidate) return null;
+      taken.add(candidate.toLowerCase());
+      if (reserveCitekey(s, candidate, readingUuid)) return candidate;
+    }
+    return null;
+  })();
 }
 
 export function releaseCitekey(s: Stores, key: string): void {

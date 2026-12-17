@@ -1,9 +1,22 @@
 import { createHash, randomBytes } from "node:crypto";
-import { closeSync, createWriteStream, existsSync, openSync, readFileSync, readdirSync, renameSync, rmSync, statSync } from "node:fs";
+import {
+  copyFileSync,
+  createWriteStream,
+  existsSync,
+  linkSync,
+  mkdirSync,
+  readFileSync,
+  readdirSync,
+  renameSync,
+  rmSync,
+  statSync,
+  unlinkSync,
+} from "node:fs";
+import os from "node:os";
 import { basename, extname, join, relative } from "node:path";
 import type { Readable } from "node:stream";
 import { getMeta, now, setMeta, type ReadingFormat } from "./db.js";
-import { detectFormat, ingestFile, sha256 } from "./files.js";
+import { detectFormat, ingestFile, ingestFileFromPath, sha256 } from "./files.js";
 import { indexReadings } from "./indexer.js";
 import { type Stores, ToolError } from "./readings.js";
 
@@ -131,7 +144,6 @@ export async function scanUploads(
     const mtime = Math.floor(st.mtimeMs);
     const before = known.get(rel);
     if (before && before.size === st.size && before.mtime === mtime) continue;
-    // Wait for SMB/NFS copies to settle unless explicitly marked fresh (browser upload) or tests skip settle.
     if (!options.skipSettle && !fresh.has(rel) && Date.now() - st.mtimeMs < SETTLE_MS) continue;
 
     let hash = "";
@@ -184,7 +196,6 @@ export async function scanUploads(
       pandocPath: s.config.pandocPath,
       uuids: newlyIngestedUuids,
     });
-    // Refresh upload intake titles after metadata backfill from HTML/MD/DOCX/EPUB extractors
     const getReading = s.data.prepare("SELECT sha256, title FROM readings WHERE uuid = ?");
     const updIntake = s.data.prepare("UPDATE intake SET title = ? WHERE ident = ?");
     const updScan = s.index.prepare("UPDATE upload_files SET title = ? WHERE sha256 = ?");
@@ -212,6 +223,45 @@ export function safeUploadFilename(raw: string): string {
   return `${stem}${ext}`;
 }
 
+/**
+ * Places a completed temporary file into `dir` under a unique non-colliding filename without
+ * overwriting existing files or leaving an empty placeholder behind: tries atomic `linkSync`
+ * (which fails with EEXIST if the target exists) then removes `partPath`, falling back to
+ * `copyFileSync(..., COPYFILE_EXCL)` / `renameSync` on filesystems that disallow hard links.
+ */
+function placeAtomicallyInDir(dir: string, partPath: string, filename: string): string {
+  const ext = extname(filename);
+  const stem = filename.slice(0, filename.length - ext.length);
+  for (let n = 1; n < 10_000; n++) {
+    const target = n === 1 ? filename : `${stem} (${n})${ext}`;
+    const dest = join(dir, target);
+    try {
+      linkSync(partPath, dest);
+      unlinkSync(partPath);
+      return target;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code === "EEXIST") continue;
+      if (code === "EXDEV" || code === "EPERM" || code === "ENOTSUP" || code === "EOPNOTSUPP") {
+        // Fallback for SMB/FAT mounts that don't support hard links: write exclusively via temp in same dir
+        if (existsSync(dest)) continue;
+        const localTmp = join(dir, `.upload-${randomBytes(6).toString("hex")}.part`);
+        try {
+          copyFileSync(partPath, localTmp);
+          renameSync(localTmp, dest);
+          rmSync(partPath, { force: true });
+          return target;
+        } catch (copyErr) {
+          rmSync(localTmp, { force: true });
+          throw copyErr;
+        }
+      }
+      throw err;
+    }
+  }
+  throw new ToolError(`Could not allocate a unique filename for "${filename}" in ${dir}.`, "filename_collision");
+}
+
 export interface SaveUploadResult {
   key: string;
   uuid: string;
@@ -222,62 +272,30 @@ export interface SaveUploadResult {
   message: string;
 }
 
-/**
- * Browser upload handler for `/admin/intake/upload`:
- * - If `READINGS_UPLOAD_DIR` is enabled and mounted, streams atomically via a hidden `.part` file
- *   into the drop folder and scans/ingests it immediately.
- * - If `READINGS_UPLOAD_DIR` is off, buffers safely (capped at 200 MB) and ingests directly into
- *   `READINGS_FILES` + `data.db` + `index.db` so browser uploads work even without a NAS mount!
- */
-export async function saveUploadBytes(
+async function finalizeUploadedFile(
   s: Stores,
-  rawName: string,
-  bytes: Uint8Array,
+  filename: string,
+  tempPath: string,
+  hash: string,
+  size: number,
+  head: Uint8Array,
   actor?: string | null,
 ): Promise<SaveUploadResult> {
-  if (bytes.length === 0) throw new ToolError("Uploaded file is empty.", "empty_upload");
-  if (bytes.length > MAX_UPLOAD_BYTES) {
-    throw new ToolError(`File exceeds ${MAX_UPLOAD_BYTES / 1024 / 1024} MB limit.`, "too_large");
-  }
-  const filename = safeUploadFilename(rawName);
-  const format = detectFormat(filename, bytes);
+  const format = detectFormat(filename, head);
   if (!format) {
     throw new ToolError(`Unsupported file type "${filename}". Accepted: .pdf, .html, .htm, .md, .epub, .docx.`, "unsupported_format");
   }
 
   let dropPath: string | null = null;
   const root = s.config.uploadDir;
+  let ingestSourcePath = tempPath;
+
   if (root && existsSync(root)) {
-    const part = join(root, `.upload-${randomBytes(6).toString("hex")}.part`);
-    try {
-      await new Promise<void>((resolve, reject) => {
-        const ws = createWriteStream(part, { flags: "wx" });
-        ws.on("error", reject);
-        ws.on("finish", resolve);
-        ws.end(bytes);
-      });
-      const ext = extname(filename);
-      const stem = filename.slice(0, filename.length - ext.length);
-      let target = filename;
-      for (let n = 2; ; n++) {
-        try {
-          closeSync(openSync(join(root, target), "wx"));
-          break;
-        } catch (err) {
-          if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
-          target = `${stem} (${n})${ext}`;
-        }
-      }
-      renameSync(part, join(root, target));
-      dropPath = target;
-    } catch (err) {
-      rmSync(part, { force: true });
-      throw err;
-    }
+    dropPath = placeAtomicallyInDir(root, tempPath, filename);
+    ingestSourcePath = join(root, dropPath);
   }
 
-  const ing = ingestFile(s.data, s.config.filesDir, {
-    bytes,
+  const ing = ingestFileFromPath(s.data, s.config.filesDir, ingestSourcePath, hash, size, {
     format,
     filename,
     sourceKind: "upload",
@@ -318,27 +336,100 @@ export async function saveUploadBytes(
   };
 }
 
-/** Streams a raw HTTP body (bounded to MAX_UPLOAD_BYTES) into `saveUploadBytes`. */
+function stagingDir(s: Stores): string {
+  if (s.config.uploadDir && existsSync(s.config.uploadDir)) return s.config.uploadDir;
+  mkdirSync(s.config.filesDir, { recursive: true });
+  return existsSync(s.config.filesDir) ? s.config.filesDir : os.tmpdir();
+}
+
+/** Browser upload from an in-memory buffer (e.g. multipart form submit). */
+export async function saveUploadBytes(
+  s: Stores,
+  rawName: string,
+  bytes: Uint8Array,
+  actor?: string | null,
+): Promise<SaveUploadResult> {
+  if (bytes.length === 0) throw new ToolError("Uploaded file is empty.", "empty_upload");
+  if (bytes.length > MAX_UPLOAD_BYTES) {
+    throw new ToolError(`File exceeds ${MAX_UPLOAD_BYTES / 1024 / 1024} MB limit.`, "too_large");
+  }
+  const filename = safeUploadFilename(rawName);
+  const part = join(stagingDir(s), `.upload-${randomBytes(6).toString("hex")}.part`);
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const ws = createWriteStream(part, { flags: "wx" });
+      ws.on("error", reject);
+      ws.on("finish", resolve);
+      ws.end(bytes);
+    });
+    const hash = sha256(bytes);
+    return await finalizeUploadedFile(s, filename, part, hash, bytes.length, bytes.subarray(0, 512), actor);
+  } finally {
+    rmSync(part, { force: true });
+  }
+}
+
+/**
+ * Streams an HTTP upload body directly to a bounded temporary `.part` file on disk while hashing
+ * incrementally (O(1) RAM regardless of file size, up to 200 MB) and ingests without buffering.
+ */
 export async function saveUploadStream(
   s: Stores,
   rawName: string,
   stream: Readable,
   actor?: string | null,
 ): Promise<SaveUploadResult> {
-  const chunks: Buffer[] = [];
-  let total = 0;
+  const filename = safeUploadFilename(rawName);
+  const part = join(stagingDir(s), `.upload-${randomBytes(6).toString("hex")}.part`);
   const hash = createHash("sha256");
-  for await (const chunk of stream) {
-    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-    total += buf.length;
-    if (total > MAX_UPLOAD_BYTES) {
-      throw new ToolError(`File exceeds ${MAX_UPLOAD_BYTES / 1024 / 1024} MB limit.`, "too_large");
-    }
-    hash.update(buf);
-    chunks.push(buf);
+  const headChunks: Buffer[] = [];
+  let headBytes = 0;
+  let total = 0;
+
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const ws = createWriteStream(part, { flags: "wx" });
+      let failed = false;
+      const fail = (err: Error) => {
+        if (failed) return;
+        failed = true;
+        stream.destroy();
+        ws.destroy();
+        reject(err);
+      };
+      ws.on("error", fail);
+      ws.on("finish", () => { if (!failed) resolve(); });
+      stream.on("error", fail);
+      stream.on("data", (rawChunk: Buffer | Uint8Array) => {
+        if (failed) return;
+        const chunk = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk);
+        total += chunk.length;
+        if (total > MAX_UPLOAD_BYTES) {
+          fail(new ToolError(`File exceeds ${MAX_UPLOAD_BYTES / 1024 / 1024} MB limit.`, "too_large"));
+          return;
+        }
+        if (headBytes < 512) {
+          const take = chunk.subarray(0, 512 - headBytes);
+          headChunks.push(take);
+          headBytes += take.length;
+        }
+        hash.update(chunk);
+        if (!ws.write(chunk)) {
+          stream.pause();
+          ws.once("drain", () => stream.resume());
+        }
+      });
+      stream.on("end", () => {
+        if (!failed) ws.end();
+      });
+    });
+
+    if (total === 0) throw new ToolError("Uploaded file is empty.", "empty_upload");
+    const head = new Uint8Array(Buffer.concat(headChunks, headBytes));
+    return await finalizeUploadedFile(s, filename, part, hash.digest("hex"), total, head, actor);
+  } finally {
+    rmSync(part, { force: true });
   }
-  const bytes = new Uint8Array(Buffer.concat(chunks, total));
-  return saveUploadBytes(s, rawName, bytes, actor);
 }
 
 export function uploadFolderStatus(s: Stores) {

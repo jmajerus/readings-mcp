@@ -1,5 +1,5 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { basename, extname, join } from "node:path";
 import { type Coverage, type DB, type ReadingFormat, type SourceKind, type StoredAuthor, now, recordChange } from "./db.js";
 
@@ -59,6 +59,30 @@ export function storeFile(filesDir: string, bytes: Uint8Array, format: ReadingFo
   return { sha256: hash, filePath: rel, bytes: bytes.length };
 }
 
+/** Atomically places a pre-hashed file on disk into the content-addressed store without buffering it in RAM. */
+export function storeFileFromPath(
+  filesDir: string,
+  sourcePath: string,
+  hash: string,
+  size: number,
+  format: ReadingFormat,
+): { sha256: string; filePath: string; bytes: number } {
+  const rel = relativeFilePath(hash, format);
+  const abs = absoluteFilePath(filesDir, rel);
+  if (!existsSync(abs)) {
+    mkdirSync(join(filesDir, hash.slice(0, 2)), { recursive: true });
+    const tmp = `${abs}.${randomBytes(6).toString("hex")}.tmp`;
+    try {
+      copyFileSync(sourcePath, tmp);
+      renameSync(tmp, abs);
+    } catch (error) {
+      rmSync(tmp, { force: true });
+      throw error;
+    }
+  }
+  return { sha256: hash, filePath: rel, bytes: size };
+}
+
 export function readStoredFile(filesDir: string, relPath: string): Uint8Array | null {
   const abs = absoluteFilePath(filesDir, relPath);
   if (!existsSync(abs)) return null;
@@ -113,6 +137,22 @@ const titleFromFilename = (filename: string | null | undefined): string => {
 };
 
 /**
+ * Archives a pre-hashed file on disk into files/ without buffering the whole file in memory,
+ * and creates (or deduplicates) a reading record in data.db.
+ */
+export function ingestFileFromPath(
+  data: DB,
+  filesDir: string,
+  sourcePath: string,
+  hash: string,
+  size: number,
+  input: Omit<IngestInput, "bytes"> & { format: ReadingFormat },
+): IngestResult {
+  const stored = storeFileFromPath(filesDir, sourcePath, hash, size, input.format);
+  return upsertReadingRow(data, stored, input.format, input);
+}
+
+/**
  * Archives original bytes into files/ and creates (or deduplicates) a reading record in data.db.
  * Deduplication checks active readings with the same SHA-256 so the same file is never ingested twice.
  */
@@ -120,6 +160,15 @@ export function ingestFile(data: DB, filesDir: string, input: IngestInput): Inge
   const format = input.format ?? detectFormat(input.filename, input.bytes);
   if (!format) throw new Error(`Unsupported or unrecognized reading format${input.filename ? ` (${input.filename})` : ""}. Supported: pdf, html, md, epub, docx.`);
   const stored = storeFile(filesDir, input.bytes, format);
+  return upsertReadingRow(data, stored, format, input);
+}
+
+function upsertReadingRow(
+  data: DB,
+  stored: { sha256: string; filePath: string; bytes: number },
+  format: ReadingFormat,
+  input: Omit<IngestInput, "bytes">,
+): IngestResult {
   const existing = data.prepare("SELECT uuid, file_path, format, bytes FROM readings WHERE sha256 = ? AND status = 'active' LIMIT 1")
     .get(stored.sha256) as { uuid: string; file_path: string; format: ReadingFormat; bytes: number } | undefined;
   if (existing) {

@@ -1,4 +1,4 @@
-import { blockersOf, citekeyCall, keysTaken, mintCitekey, reserveCitekey } from "./citekeys.js";
+import { blockersOf, citekeyCall, keysTaken, mintAndReserveCitekey, reserveCitekey } from "./citekeys.js";
 import { buildLocalCsl, formatAuthorsDisplay, resolveEffectiveReading } from "./csl.js";
 import { now, recordChange, type ReadingRow } from "./db.js";
 import { resolveReading, type Stores, ToolError } from "./readings.js";
@@ -283,15 +283,13 @@ export function fileReading(s: Stores, params: FileReadingParams) {
 
     let mintedKey: string | null = null;
     if (effective.citekeySource === "pinned") {
-      mintedKey = effective.citekey;
-      reserveCitekey(s, mintedKey, reading.uuid);
-    } else if (!blockers.length) {
-      const candidate = mintCitekey(s, csl, taken);
-      if (candidate) {
-        mintedKey = candidate;
-        taken.add(candidate.toLowerCase());
-        reserveCitekey(s, candidate, reading.uuid);
+      if (!reserveCitekey(s, effective.citekey, reading.uuid)) {
+        throw new ToolError(`Pinned citekey "${effective.citekey}" is already reserved by another pending filing.`, "citekey_conflict");
       }
+      mintedKey = effective.citekey;
+      taken.add(mintedKey.toLowerCase());
+    } else if (!blockers.length) {
+      mintedKey = mintAndReserveCitekey(s, csl, reading.uuid, taken);
     }
 
     const { id: _omitId, ...cslPayload } = csl;

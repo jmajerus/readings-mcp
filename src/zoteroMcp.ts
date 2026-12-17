@@ -67,11 +67,21 @@ export function addedKey(text: string): string | null {
   return text.match(/Item key:\s*`?([A-Z0-9]{8})`?/i)?.[1]?.toUpperCase() ?? null;
 }
 
-export function preparedCalls(detail: string | null): { calls: Call[]; error?: string; started?: boolean; citekey?: string | null } {
+export function preparedCalls(detail: string | null): {
+  calls: Call[];
+  error?: string;
+  started?: boolean;
+  may_have_added?: boolean;
+  citekey?: string | null;
+} {
   if (!detail) return { calls: [] };
   try {
-    const d = JSON.parse(detail) as Call[] | { calls?: Call[]; error?: string; started?: boolean; citekey?: string | null };
-    return Array.isArray(d) ? { calls: d } : { calls: d.calls ?? [], error: d.error, started: d.started, citekey: d.citekey };
+    const d = JSON.parse(detail) as
+      | Call[]
+      | { calls?: Call[]; error?: string; started?: boolean; may_have_added?: boolean; citekey?: string | null };
+    return Array.isArray(d)
+      ? { calls: d }
+      : { calls: d.calls ?? [], error: d.error, started: d.started, may_have_added: d.may_have_added, citekey: d.citekey };
   } catch {
     return { calls: [] };
   }
@@ -113,7 +123,7 @@ export async function sendPrepared(
   s: Stores,
   idents: string[],
   by?: string,
-  options: { retry?: boolean } = {},
+  options: { retry?: boolean; confirmNotAdded?: boolean; reconcileItemKeys?: Record<string, string> } = {},
 ): Promise<SentResult[]> {
   if (!s.config.zoteroMcpUrl) {
     throw new ZoteroMcpError("Filing from /admin/intake is off (READINGS_ZOTERO_MCP_URL); ask an agent to make the calls instead.");
@@ -148,6 +158,29 @@ export async function sendPrepared(
     for (const ident of [...new Set(idents)]) {
       const before = get.get(ident) as Row | undefined;
       if (!before) continue;
+      const beforeDetail = preparedCalls(before.detail);
+      const reconciledKey = options.reconcileItemKeys?.[ident]?.trim().toUpperCase() || null;
+
+      // Guard against blindly replaying zotero_add_item when a previous send stalled during or right
+      // after zotero_add_item without returning a confirmed item key (would risk creating a duplicate!).
+      if (
+        options.retry &&
+        sendState(before) === "stalled" &&
+        beforeDetail.may_have_added &&
+        !reconciledKey &&
+        !options.confirmNotAdded
+      ) {
+        out.push({
+          ident,
+          reading_uuid: before.reading_uuid,
+          ok: false,
+          stalled: true,
+          error:
+            "zotero_add_item may have already created an item before stalling. Check Zotero: either provide its item key to finish linking, mark sent, or explicitly confirm it was not added before replaying.",
+        });
+        continue;
+      }
+
       const lapsed = new Date(Date.now() - SENDING_LAPSE).toISOString();
       if (!claim.run(by ?? null, now(), ident, options.retry ? 1 : 0, lapsed).changes) {
         const st = sendState(before);
@@ -173,11 +206,17 @@ export async function sendPrepared(
         }
       }
 
-      let { calls, started = false, citekey } = preparedCalls(before.detail);
-      let key = before.item_key;
+      let { calls, started = false, citekey } = beforeDetail;
+      let key = reconciledKey ?? before.item_key;
+      if (reconciledKey && calls[0]?.tool === "zotero_add_item") {
+        // Owner confirmed the item exists in Zotero under reconciledKey; skip add and finish remaining calls.
+        calls = calls.slice(1).map((c) => fill(c, reconciledKey));
+      }
+      let currentTool: string | null = null;
       try {
         while (calls.length) {
           const call = key ? fill(calls[0], key) : calls[0];
+          currentTool = call.tool;
           if (Object.values(call.arguments).some(hasPlaceholder)) {
             throw new ToolRefused(`${call.tool} needs the key zotero_add_item returns, and there isn't one.`);
           }
@@ -217,10 +256,17 @@ export async function sendPrepared(
       } catch (error) {
         const message = (error as Error).message;
         const stalled = error instanceof CutOff;
+        const mayHaveAdded = stalled && currentTool === "zotero_add_item" && !key;
         save.run(
           stalled ? "stalled" : "prepared",
           key,
-          JSON.stringify({ calls, error: message, started: started || stalled, citekey }),
+          JSON.stringify({
+            calls,
+            error: message,
+            started: started || stalled,
+            ...(mayHaveAdded ? { may_have_added: true } : {}),
+            citekey,
+          }),
           by ?? null,
           now(),
           ident,
