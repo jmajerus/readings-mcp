@@ -874,7 +874,7 @@ export function pinPageLabels(
   }));
 
   return {
-    key: effective.key,
+    reading: effective.key,
     title: effective.title,
     label_source: rel?.source ?? null,
     page_count: pageCount,
