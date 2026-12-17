@@ -120,7 +120,7 @@ function backfillMetadata(
   if (!updates.length) return;
   updates.push("updated_at = ?");
   params.push(now(), reading.uuid);
-  data.prepare(`UPDATE readings SET ${updates.join(", ")} WHERE uuid = ?`).run(...params);
+  data.prepare(`UPDATE readings SET ${updates.join(", ")} WHERE uuid = ? AND status = 'active'`).run(...params);
 }
 
 /**
@@ -133,6 +133,9 @@ export function relabelReading(data: Database.Database, index: Database.Database
   numbering: string | null;
   changed: boolean;
 } | null {
+  const statusRow = data.prepare("SELECT status FROM readings WHERE uuid = ?").get(uuid) as { status: string } | undefined;
+  if (statusRow?.status !== "active") return null;
+
   const file = index.prepare("SELECT sha256, format, label_source, numbering, pdf_producer, pdf_creator FROM files WHERE reading_uuid = ?")
     .get(uuid) as {
       sha256: string;
@@ -228,6 +231,9 @@ export async function indexReadings(
     }
   }
 
+  const getStatus = data.prepare("SELECT status FROM readings WHERE uuid = ?");
+  const isStillActive = (uuid: string): boolean =>
+    (getStatus.get(uuid) as { status: string } | undefined)?.status === "active";
   const getFile = index.prepare("SELECT sha256, extractor_version, status, error FROM files WHERE reading_uuid = ?");
   const upsertFile = index.prepare(`
     INSERT INTO files (
@@ -265,6 +271,10 @@ export async function indexReadings(
 
   for (let idx = 0; idx < active.length; idx++) {
     const reading = active[idx];
+    if (!isStillActive(reading.uuid)) {
+      opts.onProgress?.(idx + 1, active.length, reading.uuid);
+      continue;
+    }
     const expectedVersion = currentExtractorVersion(reading.format);
     const existing = getFile.get(reading.uuid) as
       | { sha256: string; extractor_version: number | null; status: string; error: string | null }
@@ -289,6 +299,10 @@ export async function indexReadings(
     const ts = now();
     const bytes = readStoredFile(opts.filesDir, reading.file_path);
     if (!bytes) {
+      if (!isStillActive(reading.uuid)) {
+        opts.onProgress?.(idx + 1, active.length, reading.uuid);
+        continue;
+      }
       upsertFile.run(
         reading.uuid, reading.sha256, reading.format, "missing", `Stored file missing: ${reading.file_path}`,
         reading.bytes, expectedVersion, 0, reading.format === "pdf" ? "page" : "location",
@@ -304,6 +318,13 @@ export async function indexReadings(
         pandocPath: opts.pandocPath,
         sourceUrl: reading.url,
       });
+
+      // Re-check after async extraction: an admin may have archived this reading while
+      // extraction was in flight, so do not restore its rows in index.db or backfill metadata.
+      if (!isStillActive(reading.uuid)) {
+        opts.onProgress?.(idx + 1, active.length, reading.uuid);
+        continue;
+      }
 
       let labelSource: LabelSource = "unpaginated";
       let numbering: string | null = null;
@@ -381,6 +402,10 @@ export async function indexReadings(
       backfillMetadata(data, reading, extracted.metadata);
       summary.indexed += 1;
     } catch (err) {
+      if (!isStillActive(reading.uuid)) {
+        opts.onProgress?.(idx + 1, active.length, reading.uuid);
+        continue;
+      }
       const message = err instanceof Error ? err.message : String(err);
       upsertFile.run(
         reading.uuid, reading.sha256, reading.format, "failed", message,

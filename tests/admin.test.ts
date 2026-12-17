@@ -375,4 +375,42 @@ Granite anchorages resist horizontal pull for centuries.
       env.cleanup();
     }
   });
+
+  it("does not restore index rows when a reading is archived while indexReadings is mid-extraction", async () => {
+    const env = makeTestEnv();
+    const pdfIng = ingestFile(env.stores.data, env.stores.config.filesDir, {
+      bytes: makePdf([
+        ["Transient page text that must not be re-indexed after archiving."],
+        ["Second page of the archived PDF."],
+      ]),
+      filename: "race-archive.pdf",
+      sourceKind: "cli",
+      title: "Race Archive PDF",
+    });
+
+    try {
+      // indexReadings synchronously snapshots active readings and suspends at `await extractReading(...)`
+      const indexing = indexReadings(env.stores.data, env.stores.index, {
+        filesDir: env.stores.config.filesDir,
+        force: true,
+      });
+
+      // Simulate admin archiving while extraction is in flight
+      env.stores.data.prepare("UPDATE readings SET status = 'archived', updated_at = ? WHERE uuid = ?").run(now(), pdfIng.uuid);
+      env.stores.index.transaction(() => {
+        env.stores.index.prepare("DELETE FROM passages WHERE reading_uuid = ?").run(pdfIng.uuid);
+        env.stores.index.prepare("DELETE FROM pages WHERE reading_uuid = ?").run(pdfIng.uuid);
+        env.stores.index.prepare("DELETE FROM outline WHERE reading_uuid = ?").run(pdfIng.uuid);
+        env.stores.index.prepare("DELETE FROM files WHERE reading_uuid = ?").run(pdfIng.uuid);
+      })();
+
+      const summary = await indexing;
+      expect(summary.indexed).toBe(0);
+      expect(env.stores.index.prepare("SELECT COUNT(*) FROM files WHERE reading_uuid = ?").pluck().get(pdfIng.uuid)).toBe(0);
+      expect(env.stores.index.prepare("SELECT COUNT(*) FROM pages WHERE reading_uuid = ?").pluck().get(pdfIng.uuid)).toBe(0);
+      expect(env.stores.index.prepare("SELECT COUNT(*) FROM passages WHERE reading_uuid = ?").pluck().get(pdfIng.uuid)).toBe(0);
+    } finally {
+      env.cleanup();
+    }
+  });
 });
