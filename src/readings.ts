@@ -771,7 +771,19 @@ export async function citePassage(stores: Stores, params: CiteParams) {
   }
 
   const { csl, source: cslSource } = await resolveCsl(effective, stores.config.holdingsUrl, stores.fetchFn);
-  if (effective.citekeySource === "proposed") {
+  const bookLink = reading.coverage === "excerpt" ? effective.links.find((l) => l.relation === "excerpt_of" && l.item) : undefined;
+  const book = bookLink?.item
+    ? { zotero: `zotero:${bookLink.zotero_library}/${bookLink.zotero_key}`, citekey: bookLink.item.citekey ?? null, title: bookLink.item.title }
+    : null;
+  if (book) {
+    warnings.push(
+      book.citekey
+        ? `This is a chapter scanned from the book "${book.title}": cite the book (citekey "${book.citekey}", ${book.zotero}) with this locator, not the chapter. Don't file the chapter in Zotero.`
+        : `This is a chapter scanned from the book "${book.title}" (${book.zotero}), which has no citekey in Zotero yet: give the book one there, then cite it with this locator. Don't file the chapter.`,
+    );
+  } else if (reading.coverage === "excerpt" && effective.citekeySource === "proposed") {
+    warnings.push(`The citekey "${effective.citekey}" is only proposed. This excerpt isn't linked to its book: if the book is in Zotero, link it with pin_citekey(..., zotero_key: <the book's key>, relation: "excerpt_of") and cite the book, rather than filing the excerpt.`);
+  } else if (effective.citekeySource === "proposed") {
     warnings.push(`The citekey "${effective.citekey}" is only proposed: the reading isn't filed in Zotero. File it (file_reading, or zotero_add_item then pin_citekey) before the citekey is relied on.`);
   }
 
@@ -787,6 +799,7 @@ export async function citePassage(stores: Stores, params: CiteParams) {
     locator,
     locator_text: locatorText(locator),
     position,
+    ...(book ? { book } : {}),
     ...(anchor ? { anchor } : {}),
     ...(warnings.length ? { warnings } : {}),
   };
