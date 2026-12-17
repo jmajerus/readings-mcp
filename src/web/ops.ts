@@ -293,6 +293,17 @@ function renderHealthPage(stores: Stores, actor: string): string {
           <dt>holdings-mcp</dt><dd><code>${esc(cfg.holdingsUrl ?? "off")}</code></dd>
           <dt>zotero-mcp</dt><dd><code>${esc(cfg.zoteroMcpUrl ?? "off")}</code></dd>
           <dt>quote-mcp</dt><dd><code>${esc(cfg.quoteMcpUrl ?? "off")}</code></dd>
+          <dt>Paperless-ngx</dt><dd>${
+            cfg.paperless
+              ? `<code>${esc(cfg.paperless.url)}</code> (${esc(
+                  [cfg.paperless.tag ? `tag: ${cfg.paperless.tag}` : null, cfg.paperless.docType ? `type: ${cfg.paperless.docType}` : null]
+                    .filter(Boolean)
+                    .join(", ") || "unfiltered",
+                )}, ${num(st.paperless.docs_total)} docs${st.paperless.last_poll ? `, polled ${esc(st.paperless.last_poll.slice(0, 19).replace("T", " "))}` : ""})${
+                  st.paperless.error ? ` ${badge(st.paperless.error, "bad")}` : ""
+                }`
+              : `<code>off</code>`
+          }</dd>
           <dt>Staging collection</dt><dd><code>${esc(cfg.stagingCollection)}</code></dd>
           <dt>Deployed</dt><dd>${deployed ? `<code>${esc(deployed.branch)}</code> @ <code>${esc(String(deployed.commit ?? "").slice(0, 10))}</code> (${esc(deployed.at)})` : "local dev"}</dd>
         </dl>
@@ -363,7 +374,9 @@ export async function handleOpsRoute(
     const form = await readForm(req);
     const force = form.get("force") === "1";
     const summary = await refresh(stores, { trigger: "admin", force });
-    const msg = `Refresh complete in ${summary.ms}ms (indexed ${summary.index.indexed}, ingested ${summary.uploads.ingested}, errors ${summary.index.errors.length}).`;
+    const ingested = summary.uploads.ingested + summary.paperless.ingested;
+    const errs = summary.index.errors.length + summary.uploads.errors.length + summary.paperless.errors.length;
+    const msg = `Refresh complete in ${summary.ms}ms (indexed ${summary.index.indexed}, ingested ${ingested}, errors ${errs}).`;
     redirect(res, `/admin/sync?notice=${encodeURIComponent(msg)}`);
     return true;
   }

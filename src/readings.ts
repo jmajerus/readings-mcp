@@ -21,6 +21,7 @@ import {
 import { type EffectiveReading, formatAuthorsDisplay, resolveCsl, resolveEffectiveReading } from "./csl.js";
 import { readStoredFile } from "./files.js";
 import { relabelReading } from "./indexer.js";
+import { paperlessStatus } from "./paperless.js";
 import { renderPdfPage } from "./pdf.js";
 
 export class ToolError extends Error {
@@ -824,6 +825,7 @@ export function readingsStatus(stores: Stores) {
       version: zoteroVersion,
       items: zoteroItems,
     },
+    paperless: paperlessStatus(stores),
     errors: failures.length,
     failures: failures.map((f) => ({ key: `reading:${f.reading_uuid}`, format: f.format, status: f.status, error: f.error })),
     last_refresh: lastRefresh ?? null,

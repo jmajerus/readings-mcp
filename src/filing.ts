@@ -1,7 +1,9 @@
+import { labelStyle } from "@jmajerus/pdf-text";
 import { blockersOf, citekeyCall, keysTaken, mintAndReserveCitekey, releaseCitekey, reserveCitekey } from "./citekeys.js";
 import { buildLocalCsl, formatAuthorsDisplay, resolveEffectiveReading } from "./csl.js";
 import { now, recordChange, type ReadingRow } from "./db.js";
-import { resolveReading, type Stores, ToolError } from "./readings.js";
+import { paperlessStatus } from "./paperless.js";
+import { pinCitekey, pinPageLabels, resolveReading, type Stores, ToolError } from "./readings.js";
 import { uploadFolderStatus } from "./uploads.js";
 import { ADDED_KEY, type Call, preparedCalls, sendState } from "./zoteroMcp.js";
 
@@ -78,7 +80,7 @@ export function intakeWorklist(
 
   for (const row of intakeRows) {
     if (row.kind === "zotero_filing") filingByIdent.set(row.ident.toLowerCase(), row);
-    if ((row.kind === "upload" || row.kind === "url") && row.status === "review" && row.reading_uuid) {
+    if ((row.kind === "upload" || row.kind === "url" || row.kind === "paperless") && row.status === "review" && row.reading_uuid) {
       reviewByUuid.add(row.reading_uuid.toLowerCase());
     }
     if (row.kind === "url" && row.status === "failed") {
@@ -167,15 +169,21 @@ export function intakeWorklist(
       : entries.filter((e) => e.state === params.state)
     : entries.filter((e) => e.state !== "skipped" || e.needs_review);
 
+  const paperlessErrors = s.index
+    .prepare("SELECT paperless_id, title, error, checked_at FROM paperless_docs WHERE error IS NOT NULL ORDER BY checked_at DESC LIMIT 20")
+    .all() as { paperless_id: number; title: string; error: string; checked_at: string }[];
+
   return {
     staging_collection: s.config.stagingCollection,
     zotero_mcp_enabled: Boolean(s.config.zoteroMcpUrl),
     counts,
     uploads: uploadFolderStatus(s),
+    paperless: paperlessStatus(s),
+    paperless_errors: paperlessErrors,
     failed_urls: failedUrls.slice(0, 20),
     total: filtered.length,
     readings: filtered.slice(0, limit),
-    next: "Use file_reading with a list of reading keys to prepare zotero-mcp calls for approval, or open /admin/intake to capture URLs, drop files, and click 'File in Zotero'. For shelf-book excerpts, use pin_citekey(..., zotero_key, relation: 'excerpt_of') instead of creating a new Zotero item.",
+    next: "Use file_reading with a list of reading keys to prepare zotero-mcp calls for approval, or open /admin/intake to capture URLs, drop files, configure Paperless scans as shelf-book excerpts, and click 'File in Zotero'. For shelf-book excerpts, use pin_citekey(..., zotero_key, relation: 'excerpt_of') instead of creating a new Zotero item.",
   };
 }
 
@@ -397,7 +405,7 @@ export function fileReading(s: Stores, params: FileReadingParams) {
   };
 }
 
-/** Dismisses the metadata review flag on upload/url intake rows for a reading, or clears a failed URL row. */
+/** Dismisses the metadata review flag on upload/url/paperless intake rows for a reading, or clears a failed URL row. */
 export function dismissIntake(s: Stores, target: string, actor?: string | null): number {
   const clean = target.trim();
   const uuid = clean.toLowerCase().startsWith("reading:") ? clean.slice(8) : clean;
@@ -406,4 +414,90 @@ export function dismissIntake(s: Stores, target: string, actor?: string | null):
     "UPDATE intake SET status = 'dismissed', updated_by = ?, updated_at = ? WHERE (ident = ? OR lower(reading_uuid) = lower(?)) AND status IN ('review', 'failed')",
   ).run(actor ?? null, ts, clean, uuid);
   return r1.changes;
+}
+
+export interface ConfigureExcerptParams {
+  reading: string;
+  excerpt_range?: string | null;
+  zotero_key?: string | null;
+  zotero_library?: string;
+  file_page?: number | null;
+  page_label?: string | null;
+  unpaginated?: boolean;
+  actor?: string | null;
+}
+
+/**
+ * One-step shelf-book excerpt setup (used from `/admin/intake` for Paperless scans and PDF excerpts):
+ * marks `coverage = 'excerpt'`, records `excerpt_range`, optionally links to a parent shelf `book`
+ * in Zotero (`relation = 'excerpt_of'`), optionally pins printed PDF page labels, and dismisses the
+ * intake `review` flag.
+ */
+export function configureExcerpt(s: Stores, params: ConfigureExcerptParams) {
+  const resolved = resolveReading(s, params.reading);
+  const rawKey = params.zotero_key?.trim().toUpperCase() || null;
+  if (rawKey && !/^[A-Z0-9]{8}$/.test(rawKey)) {
+    throw new ToolError(`Invalid Zotero item key "${rawKey}" (expected an 8-character key).`, "invalid_zotero_key");
+  }
+  const cleanRange = params.excerpt_range?.trim() || null;
+  const cleanLabel = params.page_label?.trim() || null;
+  const filePage = params.file_page ?? 1;
+
+  if ((cleanLabel || params.unpaginated) && resolved.reading.format !== "pdf") {
+    throw new ToolError("PDF page labels can only be pinned on PDF readings.", "not_pdf");
+  }
+  if (cleanLabel) {
+    const pageCount = resolved.file?.page_count ?? 0;
+    if (!Number.isInteger(filePage) || filePage < 1 || (pageCount > 0 && filePage > pageCount)) {
+      throw new ToolError(`Invalid file_page ${filePage} (must be 1..${pageCount || "?"}).`, "invalid_pin");
+    }
+    if (!labelStyle(cleanLabel)) {
+      throw new ToolError(`Invalid page_label "${cleanLabel}" (must be arabic like "82" or roman like "xii").`, "invalid_pin");
+    }
+  }
+
+  // If this reading had a prepared (not sending/stalled) standalone Zotero filing and is now
+  // being linked to a parent shelf book, release its reserved citekey and dismiss that filing.
+  if (rawKey) {
+    const fRow = s.data
+      .prepare("SELECT status, detail, updated_at FROM intake WHERE ident = ?")
+      .get(filingIdent(resolved.reading.uuid)) as { status: string; detail: string | null; updated_at: string } | undefined;
+    const send = fRow ? sendState(fRow) : null;
+    if (send === "sending" || send === "stalled") {
+      throw new ToolError(
+        `Cannot convert to a shelf-book excerpt while a standalone Zotero filing is ${send}; resolve it first.`,
+        "filing_in_flight",
+      );
+    }
+    if (fRow?.status === "prepared") {
+      const prevKey = preparedCalls(fRow.detail).citekey;
+      if (prevKey) releaseCitekey(s, prevKey);
+      s.data.prepare("DELETE FROM citekey_reservations WHERE lower(reading_uuid) = lower(?)").run(resolved.reading.uuid);
+      s.data
+        .prepare("UPDATE intake SET status = 'dismissed', updated_by = ?, updated_at = ? WHERE ident = ?")
+        .run(params.actor ?? null, now(), filingIdent(resolved.reading.uuid));
+    }
+  }
+
+  const citeRes = pinCitekey(s, {
+    reading: resolved.reading.uuid,
+    coverage: "excerpt",
+    excerpt_range: cleanRange,
+    ...(rawKey ? { zotero_key: rawKey, zotero_library: params.zotero_library, relation: "excerpt_of" as const } : {}),
+    actor: params.actor ?? null,
+  });
+
+  let labelRes: ReturnType<typeof pinPageLabels> | null = null;
+  if (params.unpaginated) {
+    labelRes = pinPageLabels(s, { reading: resolved.reading.uuid, unpaginated: true, actor: params.actor ?? null });
+  } else if (cleanLabel) {
+    labelRes = pinPageLabels(s, {
+      reading: resolved.reading.uuid,
+      ranges: [{ file_page: filePage, page_label: cleanLabel }],
+      actor: params.actor ?? null,
+    });
+  }
+
+  dismissIntake(s, resolved.reading.uuid, params.actor ?? null);
+  return { reading: citeRes, labels: labelRes };
 }

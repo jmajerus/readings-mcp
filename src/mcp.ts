@@ -252,7 +252,7 @@ export function createMcpServer(stores: Stores, options: { actor?: string | null
     "intake_worklist",
     {
       description:
-        "List unfiled readings, auto-ingested upload drops awaiting metadata review, prepared/stalled Zotero filings, upload folder status, and failed URL captures.",
+        "List unfiled readings, auto-ingested upload drops and Paperless-ngx scans awaiting review, prepared/stalled Zotero filings, upload/Paperless status, and failed URL captures.",
       inputSchema: {
         state: z
           .enum(["unfiled", "needs_metadata", "review", "prepared", "sending", "stalled", "sent", "filed", "skipped"])
@@ -296,15 +296,23 @@ export function createMcpServer(stores: Stores, options: { actor?: string | null
   server.registerTool(
     "refresh",
     {
-      description: "Sync the Zotero mirror slice from holdings-mcp and index any new or updated readings.",
+      description: "Sync the Zotero mirror slice from holdings-mcp, scan upload-reading, poll Paperless-ngx (if configured), and index any new or updated readings.",
       inputSchema: {
         force: z.boolean().optional().describe("Force re-extraction of all readings even if unchanged."),
         skip_zotero: z.boolean().optional().describe("Skip Zotero mirror sync and only index local files."),
+        skip_paperless: z.boolean().optional().describe("Skip polling Paperless-ngx during this refresh."),
       },
     },
-    async ({ force, skip_zotero }) => {
+    async ({ force, skip_zotero, skip_paperless }) => {
       try {
-        return jsonResult(await refresh(stores, { trigger: "mcp", force, skipZotero: skip_zotero }));
+        return jsonResult(
+          await refresh(stores, {
+            trigger: "mcp",
+            force,
+            skipZotero: skip_zotero,
+            skipPaperless: skip_paperless,
+          }),
+        );
       } catch (err) {
         return errorResult(err);
       }

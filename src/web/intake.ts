@@ -1,7 +1,7 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { PassThrough } from "node:stream";
 import { captureUrl } from "../capture.js";
-import { dismissIntake, fileReading, filingIdent, intakeWorklist } from "../filing.js";
+import { configureExcerpt, dismissIntake, fileReading, filingIdent, intakeWorklist } from "../filing.js";
 import { type Stores, ToolError } from "../readings.js";
 import { refresh } from "../refresh.js";
 import { type SaveUploadResult, saveUploadStream } from "../uploads.js";
@@ -169,6 +169,60 @@ function renderIntakePage(stores: Stores, actor: string, notice?: string | null,
         .join("")
     : `<tr><td colspan="3" class="empty">No unfiled or pending readings in the intake queue.</td></tr>`;
 
+  const paperlessScans = intakeWorklist(stores, { source_kind: "paperless", limit: 50 }).readings.filter(
+    (r) => r.state !== "filed",
+  );
+  const shelfBooks = paperlessScans.length
+    ? (stores.index
+        .prepare("SELECT key, title, year, citekey FROM zotero_items WHERE trashed = 0 AND item_type = 'book' ORDER BY title COLLATE NOCASE LIMIT 1500")
+        .all() as { key: string; title: string; year: number | null; citekey: string | null }[])
+    : [];
+  const shelfBooksDatalist = shelfBooks.length
+    ? `<datalist id="shelf-books">${shelfBooks
+        .map(
+          (b) =>
+            `<option value="${esc(b.key)}">${esc(b.title)}${b.year ? ` (${b.year})` : ""}${b.citekey ? ` · ${esc(b.citekey)}` : ""}</option>`,
+        )
+        .join("")}</datalist>`
+    : "";
+
+  const paperlessExcerptHtml = paperlessScans.length
+    ? `<section class="card">
+        <h2>Paperless Scans · Quick Shelf-Book Excerpt (${paperlessScans.length})</h2>
+        <p class="note">Mark a scanned chapter or excerpt from a print shelf book, link it to its parent Zotero <code>book</code>, and optionally pin its first printed page number in one step.</p>
+        ${shelfBooksDatalist}
+        ${paperlessScans
+          .map(
+            (r) => `<form method="post" action="/admin/intake/excerpt" style="border-top:1px solid var(--border);padding:10px 0">
+              <input type="hidden" name="reading" value="${esc(r.uuid)}">
+              <div style="margin-bottom:6px">
+                <a href="/admin/readings/${encodeURIComponent(r.uuid)}"><strong>${esc(r.title)}</strong></a>
+                <span class="note"> · ${esc(r.authors || "No correspondent")}${r.year ? ` (${r.year})` : ""} · <a href="/admin/readings/${encodeURIComponent(r.uuid)}/read">Open in Reader</a></span>
+              </div>
+              <div class="actions" style="margin-top:4px">
+                <input type="text" name="excerpt_range" value="${esc(r.excerpt_range ?? "")}" placeholder="Excerpt range (e.g. chap. 4, pp. 82–115)" style="flex:1;min-width:190px">
+                <input type="text" name="zotero_key" list="shelf-books" placeholder="Parent shelf book Zotero key (opt.)" style="flex:1;min-width:190px">
+                <input type="number" name="file_page" min="1" value="1" title="PDF file page number" style="width:68px">
+                <input type="text" name="page_label" placeholder="Printed p. (opt.)" title="Printed page label at that file page" style="width:125px">
+                <button type="submit" class="primary">Save as excerpt</button>
+              </div>
+            </form>`,
+          )
+          .join("")}
+      </section>`
+    : "";
+
+  const paperlessErrorsHtml = work.paperless_errors.length
+    ? `<section class="card">
+        <h2>Paperless-ngx scan errors (${work.paperless_errors.length})</h2>
+        <ul style="font-size:0.88rem">
+          ${work.paperless_errors
+            .map((e) => `<li style="margin-bottom:6px"><code>paperless:${e.paperless_id}</code> (${esc(e.title)}) — ${esc(e.error)}</li>`)
+            .join("")}
+        </ul>
+      </section>`
+    : "";
+
   const failedHtml = work.failed_urls.length
     ? `<section class="card">
         <h2>Failed URL captures</h2>
@@ -189,11 +243,20 @@ function renderIntakePage(stores: Stores, actor: string, notice?: string | null,
       </section>`
     : "";
 
+  const paperlessFilterLabel = [
+    work.paperless.tag ? `tag "${work.paperless.tag}"` : null,
+    work.paperless.doc_type ? `type "${work.paperless.doc_type}"` : null,
+  ]
+    .filter(Boolean)
+    .join(" + ");
+
   const body = `<h1>readings-mcp · Intake</h1>
     <p class="sub">
       Staging collection: <code>${esc(work.staging_collection)}</code> ·
       Upload dir: <code>${esc(work.uploads.folder)}</code>
-      ${work.uploads.error ? `<span style="color:var(--danger)">(${esc(work.uploads.error)})</span>` : ""}
+      ${work.uploads.error ? `<span style="color:var(--danger)">(${esc(work.uploads.error)})</span>` : ""} ·
+      Paperless: <code>${esc(work.paperless.configured ? `${paperlessFilterLabel || "configured"} (${work.paperless.docs_total} docs)` : "off")}</code>
+      ${work.paperless.error ? `<span style="color:var(--danger)">(${esc(work.paperless.error)})</span>` : ""}
     </p>
 
     <div class="two-col">
@@ -219,6 +282,8 @@ function renderIntakePage(stores: Stores, actor: string, notice?: string | null,
         <div id="upload-status" class="note"></div>
       </section>
     </div>
+
+    ${paperlessExcerptHtml}
 
     <section class="card">
       <h2>Intake worklist (${work.total})</h2>
@@ -248,6 +313,7 @@ function renderIntakePage(stores: Stores, actor: string, notice?: string | null,
       </form>
     </section>
 
+    ${paperlessErrorsHtml}
     ${failedHtml}`;
 
   return renderAdminPage(
@@ -360,6 +426,35 @@ export async function handleIntakeRoute(
       }
       fileReading(stores, { readings, skip: true, actor });
       redirect(res, `/admin/intake?notice=${encodeURIComponent(`Skipped ${readings.length} reading(s).`)}`);
+      return true;
+    }
+
+    if (pathname === "/admin/intake/excerpt") {
+      const target = form.get("reading")?.trim() ?? "";
+      if (!target) {
+        redirect(res, `/admin/intake?error=${encodeURIComponent("Missing reading identifier.")}`);
+        return true;
+      }
+      const excerptRange = form.get("excerpt_range")?.trim() || null;
+      const zoteroKey = form.get("zotero_key")?.trim() || null;
+      const pageLabel = form.get("page_label")?.trim() || null;
+      const filePageRaw = form.get("file_page")?.trim() || "";
+      const filePage = filePageRaw ? Number(filePageRaw) : 1;
+      const unpaginated = form.get("unpaginated") === "1";
+
+      const result = configureExcerpt(stores, {
+        reading: target,
+        excerpt_range: excerptRange,
+        zotero_key: zoteroKey,
+        file_page: pageLabel ? filePage : null,
+        page_label: pageLabel,
+        unpaginated,
+        actor,
+      });
+      const parts = [`Saved ${result.reading.key} as shelf-book excerpt`];
+      if (zoteroKey) parts.push(`linked to ${zoteroKey.toUpperCase()}`);
+      if (result.labels) parts.push(`labels: ${result.labels.label_source}`);
+      redirect(res, `/admin/intake?notice=${encodeURIComponent(parts.join(" · ") + ".")}`);
       return true;
     }
 
