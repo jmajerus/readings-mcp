@@ -1,6 +1,7 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { labelToSend } from "@jmajerus/pdf-text";
 import { type ReaderAdjustRequest, type ReaderPagesResponse, readerParts, readerRange } from "@jmajerus/reader";
+import { reanchorAnchors } from "../anchors.js";
 import { releaseCitekey } from "../citekeys.js";
 import { formatAuthorsDisplay, resolveEffectiveReading } from "../csl.js";
 import {
@@ -834,6 +835,7 @@ export async function handleReadingsRoute(
           stores.index.prepare("DELETE FROM outline WHERE reading_uuid = ?").run(resolved.reading.uuid);
           stores.index.prepare("DELETE FROM files WHERE reading_uuid = ?").run(resolved.reading.uuid);
         })();
+        reanchorAnchors(stores.data, stores.index, [resolved.reading.uuid]);
         redirect(res, `/admin/readings?notice=${encodeURIComponent(`Archived "${resolved.effective.title}".`)}`);
         return true;
       }

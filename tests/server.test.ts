@@ -67,15 +67,35 @@ Public libraries welcome everyone without requiring a purchase.
       const feed304 = await fetch(`${srv.baseUrl}/api/holdings/readings`, { headers: { "if-none-match": etag! } });
       expect(feed304.status).toBe(304);
 
-      // 3. /api/csl
+      // 3. /api/csl + strong ETag + 304 + invalidation on metadata edit
       const cslRes = await fetch(`${srv.baseUrl}/api/csl?key=${encodeURIComponent(ing.key)}`);
       expect(cslRes.status).toBe(200);
+      const cslEtag = cslRes.headers.get("etag");
+      expect(cslEtag).toMatch(/^"[a-f0-9]{32}"$/);
+      expect(cslRes.headers.get("cache-control")).toBe("no-cache");
       const cslBody = (await cslRes.json()) as { key: string; item: { title: string; note: string } };
       expect(cslBody.item.title).toBe("Public Libraries and Quiet Spaces");
       expect(cslBody.item.note).toContain(ing.key);
 
       const cslByReading = await fetch(`${srv.baseUrl}/api/csl?reading=${encodeURIComponent(ing.key)}`);
       expect(cslByReading.status).toBe(200);
+      expect(cslByReading.headers.get("etag")).toBe(cslEtag);
+
+      const csl304 = await fetch(`${srv.baseUrl}/api/csl?reading=${encodeURIComponent(ing.key)}`, {
+        headers: { "if-none-match": cslEtag! },
+      });
+      expect(csl304.status).toBe(304);
+      expect(csl304.headers.get("etag")).toBe(cslEtag);
+
+      env.stores.data.prepare("UPDATE readings SET title = 'Public Libraries (Revised)' WHERE uuid = ?").run(ing.uuid);
+      const cslUpdated = await fetch(`${srv.baseUrl}/api/csl?reading=${encodeURIComponent(ing.key)}`, {
+        headers: { "if-none-match": cslEtag! },
+      });
+      expect(cslUpdated.status).toBe(200);
+      expect(cslUpdated.headers.get("etag")).not.toBe(cslEtag);
+      const cslUpdatedBody = (await cslUpdated.json()) as { item: { title: string } };
+      expect(cslUpdatedBody.item.title).toBe("Public Libraries (Revised)");
+      env.stores.data.prepare("UPDATE readings SET title = 'Public Libraries and Quiet Spaces' WHERE uuid = ?").run(ing.uuid);
 
       const csl404 = await fetch(`${srv.baseUrl}/api/csl?key=nonexistent`);
       expect(csl404.status).toBe(404);
