@@ -1,0 +1,738 @@
+import type { IncomingMessage, ServerResponse } from "node:http";
+import { labelToSend } from "@jmajerus/pdf-text";
+import { type ReaderPagesResponse, readerParts, readerRange } from "@jmajerus/reader";
+import { releaseCitekey } from "../citekeys.js";
+import { formatAuthorsDisplay, resolveEffectiveReading } from "../csl.js";
+import {
+  type Coverage,
+  type FileRow,
+  type ReadingRow,
+  type ZoteroRelation,
+  now,
+  recordChange,
+} from "../db.js";
+import { parseAuthorName } from "../extract/types.js";
+import { filingIdent } from "../filing.js";
+import {
+  type Stores,
+  ToolError,
+  buildFtsQuery,
+  pinCitekey,
+  pinPageLabels,
+  resolveReading,
+} from "../readings.js";
+import { preparedCalls } from "../zoteroMcp.js";
+import {
+  badge,
+  cspWithScript,
+  esc,
+  num,
+  readForm,
+  redirect,
+  renderAdminPage,
+  sameOrigin,
+  sendHtml,
+  sendJson,
+  shortTitle,
+} from "./layout.js";
+
+/**
+ * Admin library browser, reading detail + inline metadata/Zotero/label editor, and shared
+ * @jmajerus/reader web reader (Stage 3; read-only until Stage 5 wires quote-mcp highlights).
+ */
+
+const READER = readerParts({
+  path: "^/admin/readings/([^/]+)/read$",
+  pagesUrl: "/admin/readings/{id}/pages",
+  backUrl: "/admin/readings/{id}",
+});
+const READER_CSP = cspWithScript(READER.script);
+
+const ITEM_TYPES = [
+  "webpage",
+  "blogPost",
+  "magazineArticle",
+  "newspaperArticle",
+  "bookSection",
+  "document",
+  "forumPost",
+  "report",
+  "manuscript",
+  "journalArticle",
+  "book",
+];
+
+const zoteroLibraryPath = (lib: string) => (lib.startsWith("groups/") ? lib : "library");
+const zoteroSelectUrl = (s: Stores, key: string) =>
+  `zotero://select/${zoteroLibraryPath(s.config.zotero.library)}/items/${encodeURIComponent(key)}`;
+
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function renderReadingsList(stores: Stores, url: URL, actor: string): string {
+  const q = url.searchParams.get("q")?.trim() ?? "";
+  const fmt = url.searchParams.get("format")?.trim() ?? "";
+  const itemType = url.searchParams.get("item_type")?.trim() ?? "";
+  const venue = url.searchParams.get("venue")?.trim() ?? "";
+  const coverage = url.searchParams.get("coverage")?.trim() ?? "";
+  const linked = url.searchParams.get("linked")?.trim() ?? "";
+  const labelSource = url.searchParams.get("label_source")?.trim() ?? "";
+  const yearParam = url.searchParams.get("year")?.trim() ?? "";
+  const pageNum = Math.max(1, Number(url.searchParams.get("page") ?? "1") || 1);
+  const perPage = 50;
+
+  const active = stores.data
+    .prepare("SELECT * FROM readings WHERE status = 'active' ORDER BY updated_at DESC")
+    .all() as ReadingRow[];
+  const filesMap = new Map(
+    (stores.index.prepare("SELECT * FROM files").all() as FileRow[]).map((f) => [f.reading_uuid.toLowerCase(), f]),
+  );
+
+  // Optional FTS5 match set when q is provided
+  let ftsHits: Set<string> | null = null;
+  if (q) {
+    const expr = buildFtsQuery(q);
+    if (expr) {
+      const uuids = stores.index
+        .prepare("SELECT DISTINCT reading_uuid FROM passages WHERE passages MATCH ? LIMIT 500")
+        .pluck()
+        .all(expr) as string[];
+      ftsHits = new Set(uuids.map((u) => u.toLowerCase()));
+    }
+  }
+
+  const allVenues = new Set<string>();
+  const allTypes = new Set<string>();
+  const allYears = new Set<number>();
+
+  const rows = active
+    .map((r) => {
+      const eff = resolveEffectiveReading(stores.data, stores.index, r);
+      const file = filesMap.get(r.uuid.toLowerCase()) ?? null;
+      if (eff.venue) allVenues.add(eff.venue);
+      allTypes.add(eff.itemType);
+      if (eff.year) allYears.add(eff.year);
+      return { r, eff, file };
+    })
+    .filter(({ r, eff, file }) => {
+      if (fmt && r.format !== fmt) return false;
+      if (itemType && eff.itemType !== itemType) return false;
+      if (venue && (eff.venue ?? "") !== venue) return false;
+      if (coverage && r.coverage !== coverage) return false;
+      if (linked === "filed" && eff.links.length === 0) return false;
+      if (linked === "unfiled" && eff.links.length > 0) return false;
+      if (labelSource && (file?.label_source ?? "none") !== labelSource) return false;
+      if (yearParam && String(eff.year ?? "") !== yearParam) return false;
+      if (q) {
+        const ql = q.toLowerCase();
+        const metaHay = `${eff.title} ${formatAuthorsDisplay(eff.authors)} ${eff.venue ?? ""} ${eff.citekey} ${r.uuid}`.toLowerCase();
+        if (!metaHay.includes(ql) && !ftsHits?.has(r.uuid.toLowerCase())) return false;
+      }
+      return true;
+    });
+
+  const total = rows.length;
+  const totalPages = Math.max(1, Math.ceil(total / perPage));
+  const clampedPage = Math.min(pageNum, totalPages);
+  const slice = rows.slice((clampedPage - 1) * perPage, clampedPage * perPage);
+
+  const option = (val: string, label: string, selected: string) =>
+    `<option value="${esc(val)}"${val === selected ? " selected" : ""}>${esc(label)}</option>`;
+
+  const filterBar = `<form method="get" action="/admin/readings" class="filters">
+    <input type="search" name="q" value="${esc(q)}" placeholder="Search text, title, author, venue, citekey…">
+    <select name="format">
+      ${option("", "All formats", fmt)}
+      ${["pdf", "html", "md", "epub", "docx"].map((f) => option(f, f.toUpperCase(), fmt)).join("")}
+    </select>
+    <select name="item_type">
+      ${option("", "All types", itemType)}
+      ${[...allTypes].sort().map((t) => option(t, t, itemType)).join("")}
+    </select>
+    ${allVenues.size ? `<select name="venue">
+      ${option("", "All venues", venue)}
+      ${[...allVenues].sort().map((v) => option(v, shortTitle(v, 36), venue)).join("")}
+    </select>` : ""}
+    <select name="coverage">
+      ${option("", "Full & excerpts", coverage)}
+      ${option("full", "Full works", coverage)}
+      ${option("excerpt", "Excerpts", coverage)}
+    </select>
+    <select name="linked">
+      ${option("", "Filed & unfiled", linked)}
+      ${option("filed", "Linked in Zotero", linked)}
+      ${option("unfiled", "Unfiled", linked)}
+    </select>
+    <select name="label_source">
+      ${option("", "All label sources", labelSource)}
+      ${["pinned", "pdf", "inferred", "zotero_pages", "file", "unpaginated", "none"].map((s) => option(s, s, labelSource)).join("")}
+    </select>
+    <select name="year">
+      ${option("", "All years", yearParam)}
+      ${[...allYears].sort((a, b) => b - a).map((y) => option(String(y), String(y), yearParam)).join("")}
+    </select>
+    <button type="submit" class="primary">Filter</button>
+    ${q || fmt || itemType || venue || coverage || linked || labelSource || yearParam ? `<a href="/admin/readings">Reset</a>` : ""}
+  </form>`;
+
+  const tableRows = slice.length
+    ? slice
+        .map(({ r, eff, file }) => {
+          const readable = file?.status === "indexed" && (file.page_count ?? 0) > 0;
+          return `<tr>
+            <td>
+              <a href="/admin/readings/${encodeURIComponent(r.uuid)}"><strong>${esc(shortTitle(eff.title, 72))}</strong></a>
+              <div class="note">${esc(formatAuthorsDisplay(eff.authors) || "No author")}${eff.year ? ` · ${eff.year}` : ""}${eff.venue ? ` · ${esc(eff.venue)}` : ""}</div>
+              <div class="note"><code>${esc(eff.citekey)}</code> (${esc(eff.citekeySource)})${r.coverage === "excerpt" ? ` · ${badge("excerpt")}${r.excerpt_range ? ` ${esc(r.excerpt_range)}` : ""}` : ""}</div>
+            </td>
+            <td><code>${esc(r.format)}</code><div class="note">${esc(eff.itemType)}</div></td>
+            <td class="num">${file?.page_count !== null && file?.page_count !== undefined ? num(file.page_count) : "—"}<div class="note">${esc(file?.page_kind ?? "")}</div></td>
+            <td>${file?.label_source ? badge(file.label_source) : badge(file?.status ?? "unindexed", "warn")}</td>
+            <td>${eff.links.length ? eff.links.map((l) => `${badge(l.relation === "excerpt_of" ? "excerpt_of" : "filed", "good")} <code>${esc(l.zotero_key)}</code>`).join("<br>") : badge("unfiled", "warn")}</td>
+            <td>${readable ? `<a href="/admin/readings/${encodeURIComponent(r.uuid)}/read">Read</a>` : `<span class="note">${esc(file?.status ?? "unindexed")}</span>`}</td>
+          </tr>`;
+        })
+        .join("")
+    : `<tr><td colspan="6" class="empty">No readings match these filters.</td></tr>`;
+
+  const pageHref = (p: number) => {
+    const next = new URLSearchParams(url.searchParams);
+    next.set("page", String(p));
+    return `/admin/readings?${next}`;
+  };
+  const pager =
+    totalPages > 1
+      ? `<div class="pager">
+          ${clampedPage > 1 ? `<a href="${esc(pageHref(clampedPage - 1))}">← Previous</a>` : ""}
+          <span>Page ${clampedPage} of ${totalPages} (${num(total)} readings)</span>
+          ${clampedPage < totalPages ? `<a href="${esc(pageHref(clampedPage + 1))}">Next →</a>` : ""}
+        </div>`
+      : "";
+
+  const body = `<h1>Readings (${num(total)})</h1>
+    <p class="sub">Archived short readings and book excerpts searchable via readings-mcp.</p>
+    ${filterBar}
+    <div class="scroll">
+      <table>
+        <thead><tr><th>Reading</th><th>Format</th><th class="num">Size</th><th>Labels</th><th>Zotero</th><th></th></tr></thead>
+        <tbody>${tableRows}</tbody>
+      </table>
+    </div>
+    ${pager}`;
+
+  return renderAdminPage({
+    title: "Readings",
+    current: "/admin/readings",
+    actor,
+    notice: url.searchParams.get("notice"),
+    error: url.searchParams.get("error"),
+  }, body);
+}
+
+function renderReadingDetail(stores: Stores, uuid: string, url: URL, actor: string): string | null {
+  let resolved;
+  try {
+    resolved = resolveReading(stores, uuid);
+  } catch (err) {
+    if (err instanceof ToolError) return null;
+    throw err;
+  }
+  const { reading: r, effective: eff, file } = resolved;
+  const readable = file?.status === "indexed" && (file.page_count ?? 0) > 0;
+  const pinnedCite = stores.data.prepare("SELECT citekey FROM citekeys WHERE reading_uuid = ?").pluck().get(r.uuid) as string | undefined;
+  const pinRow = stores.data.prepare("SELECT ranges, unpaginated FROM label_pins WHERE reading_uuid = ?").get(r.uuid) as
+    | { ranges: string; unpaginated: number }
+    | undefined;
+  const numbering = file?.numbering ? (JSON.parse(file.numbering) as { inferred?: { suggested_pin?: { file_page: number; page_label: string } }; unpaginated_hint?: boolean; notes?: string[] }) : null;
+  const quality = file?.quality ? (JSON.parse(file.quality) as { unreadable_chars?: number; dropped_ligatures?: { ligature: string; words_affected: number }[] }) : null;
+
+  // Recent/searchable Zotero items for autocomplete datalist (books & articles)
+  const zotChoices = stores.index
+    .prepare("SELECT key, item_type, title, year, citekey FROM zotero_items WHERE trashed = 0 ORDER BY version DESC LIMIT 300")
+    .all() as { key: string; item_type: string; title: string; year: number | null; citekey: string | null }[];
+
+  const zotDatalist = `<datalist id="zotero-items">${zotChoices
+    .map((z) => `<option value="${esc(z.key)}">${esc(`[${z.item_type}] ${shortTitle(z.title, 60)}${z.year ? ` (${z.year})` : ""}${z.citekey ? ` · ${z.citekey}` : ""}`)}</option>`)
+    .join("")}</datalist>`;
+
+  const localAuthors = JSON.parse(r.authors || "[]") as { family?: string; given?: string; literal?: string }[];
+  const authorsText = formatAuthorsDisplay(localAuthors);
+
+  const outlineRows = stores.index
+    .prepare("SELECT level, title, start_page FROM outline WHERE reading_uuid = ? ORDER BY ord LIMIT 80")
+    .all(r.uuid) as { level: number; title: string; start_page: number | null }[];
+
+  const labelsCard =
+    r.format === "pdf"
+      ? `<section class="card">
+          <h2>PDF Page Labels</h2>
+          <p class="note">
+            Current source: ${badge(file?.label_source ?? "none")}
+            ${pinRow ? (pinRow.unpaginated ? " · pinned unpaginated" : ` · pinned ranges: <code>${esc(pinRow.ranges)}</code>`) : ""}
+            ${numbering?.unpaginated_hint ? " · <strong>unpaginated_hint</strong> (check a page before pinning)" : ""}
+          </p>
+          ${numbering?.inferred?.suggested_pin ? `<p class="note">Inferred suggestion: file page <code>${numbering.inferred.suggested_pin.file_page}</code> = printed <code>${esc(numbering.inferred.suggested_pin.page_label)}</code></p>` : ""}
+          ${quality ? `<p class="note">Text quality: ${quality.unreadable_chars ?? 0} unreadable chars, ${(quality.dropped_ligatures ?? []).length} dropped ligature classes</p>` : ""}
+          <form method="post" action="/admin/readings/${encodeURIComponent(r.uuid)}/labels" class="actions">
+            <label class="note">File page <input type="number" name="file_page" min="1" max="${file?.page_count ?? 9999}" value="${numbering?.inferred?.suggested_pin?.file_page ?? 1}" style="width:80px"></label>
+            <label class="note">Printed label <input type="text" name="page_label" value="${esc(numbering?.inferred?.suggested_pin?.page_label ?? "1")}" placeholder="e.g. 82 or xii" style="width:110px"></label>
+            <button type="submit" name="mode" value="pin" class="primary">Pin labels</button>
+            <button type="submit" name="mode" value="unpaginated">Mark unpaginated</button>
+            ${pinRow ? `<button type="submit" name="mode" value="clear">Clear pin</button>` : ""}
+          </form>
+        </section>`
+      : "";
+
+  const body = `<p class="sub"><a href="/admin/readings">← Readings</a></p>
+    <h1>${esc(eff.title)}</h1>
+    <p class="sub">
+      ${esc(formatAuthorsDisplay(eff.authors) || "No authors")}${eff.year ? ` · ${eff.year}` : ""}${eff.venue ? ` · ${esc(eff.venue)}` : ""}
+      · <code>${esc(eff.key)}</code>
+    </p>
+    <div class="actions">
+      ${readable ? `<a class="button primary" href="/admin/readings/${encodeURIComponent(r.uuid)}/read">Open in Reader</a>` : ""}
+      ${eff.links.map((l) => `<a class="button" href="${esc(zoteroSelectUrl(stores, l.zotero_key))}">Show ${esc(l.zotero_key)} in Zotero</a>`).join("")}
+      ${eff.url && /^https?:\/\//i.test(eff.url) ? `<a class="button" href="${esc(eff.url)}" target="_blank" rel="noopener noreferrer">Source URL ↗</a>` : ""}
+    </div>
+
+    <div class="two-col">
+      <section class="card">
+        <h2>Metadata</h2>
+        <form method="post" action="/admin/readings/${encodeURIComponent(r.uuid)}/edit" class="form-grid">
+          <label for="f-title">Title</label>
+          <input id="f-title" type="text" name="title" value="${esc(r.title)}" required>
+
+          <label for="f-authors">Authors</label>
+          <input id="f-authors" type="text" name="authors" value="${esc(authorsText)}" placeholder="Jane Doe; John Smith">
+
+          <label for="f-date">Date</label>
+          <input id="f-date" type="text" name="date" value="${esc(r.date ?? "")}" placeholder="YYYY-MM-DD or YYYY">
+
+          <label for="f-year">Year</label>
+          <input id="f-year" type="number" name="year" value="${r.year ?? ""}" placeholder="2025">
+
+          <label for="f-venue">Venue / Book</label>
+          <input id="f-venue" type="text" name="venue" value="${esc(r.venue ?? "")}" placeholder="Publication, site, or parent book">
+
+          <label for="f-url">URL</label>
+          <input id="f-url" type="url" name="url" value="${esc(r.url ?? "")}">
+
+          <label for="f-type">Item type</label>
+          <select id="f-type" name="item_type">
+            ${ITEM_TYPES.map((t) => `<option value="${t}"${t === r.item_type ? " selected" : ""}>${t}</option>`).join("")}
+          </select>
+
+          <label for="f-cov">Coverage</label>
+          <select id="f-cov" name="coverage">
+            <option value="full"${r.coverage === "full" ? " selected" : ""}>full</option>
+            <option value="excerpt"${r.coverage === "excerpt" ? " selected" : ""}>excerpt (shelf-book scan / partial)</option>
+          </select>
+
+          <label for="f-exr">Excerpt range</label>
+          <input id="f-exr" type="text" name="excerpt_range" value="${esc(r.excerpt_range ?? "")}" placeholder="e.g. chap. 4, pp. 82–115">
+
+          <label for="f-pgr">Pages range</label>
+          <input id="f-pgr" type="text" name="pages_range" value="${esc(r.pages_range ?? "")}" placeholder="e.g. 82-115">
+
+          <label for="f-notes">Notes</label>
+          <textarea id="f-notes" name="notes" rows="3">${esc(r.notes ?? "")}</textarea>
+
+          <span></span>
+          <div><button type="submit" class="primary">Save metadata</button></div>
+        </form>
+      </section>
+
+      <div>
+        <section class="card">
+          <h2>Citekey &amp; Zotero Links</h2>
+          <p class="note">Effective citekey: <code>${esc(eff.citekey)}</code> (${esc(eff.citekeySource)})</p>
+          <form method="post" action="/admin/readings/${encodeURIComponent(r.uuid)}/zotero" class="actions">
+            <input type="text" name="citekey" value="${esc(pinnedCite ?? "")}" placeholder="Pin citekey (e.g. doe2025notes)" style="flex:1">
+            <button type="submit" name="action" value="pin_citekey" class="primary">Pin</button>
+            ${pinnedCite ? `<button type="submit" name="action" value="clear_citekey">Clear</button>` : ""}
+          </form>
+
+          <h3 style="margin-top:16px">Linked Zotero Items</h3>
+          ${
+            eff.links.length
+              ? `<ul>${eff.links
+                  .map(
+                    (l) => `<li>
+                      <code>${esc(l.zotero_key)}</code> ${badge(l.relation)}
+                      ${l.item ? `— ${esc(l.item.title)}${l.item.citekey ? ` (<code>${esc(l.item.citekey)}</code>)` : ""}` : ""}
+                      <form method="post" action="/admin/readings/${encodeURIComponent(r.uuid)}/zotero" style="display:inline;margin-left:6px">
+                        <input type="hidden" name="unlink_key" value="${esc(l.zotero_key)}">
+                        <button type="submit" name="action" value="unlink" style="padding:2px 7px;font-size:12px">Unlink</button>
+                      </form>
+                    </li>`,
+                  )
+                  .join("")}</ul>`
+              : `<p class="note">Not linked to Zotero yet. File it on <a href="/admin/intake">Intake</a> or link an existing item (including a parent shelf <code>book</code>) below.</p>`
+          }
+
+          <form method="post" action="/admin/readings/${encodeURIComponent(r.uuid)}/zotero" class="actions">
+            ${zotDatalist}
+            <input type="text" name="zotero_key" list="zotero-items" placeholder="Zotero key (8 chars)" style="flex:1" required>
+            <select name="relation">
+              <option value="same">same work</option>
+              <option value="excerpt_of"${r.coverage === "excerpt" ? " selected" : ""}>excerpt_of (parent book)</option>
+            </select>
+            <button type="submit" name="action" value="link">Link</button>
+          </form>
+        </section>
+
+        ${labelsCard}
+
+        <section class="card">
+          <h2>File &amp; Provenance</h2>
+          <dl class="entry">
+            <dt>Format</dt><dd><code>${esc(r.format)}</code> (${formatBytes(r.bytes)})</dd>
+            <dt>Index</dt><dd>${badge(file?.status ?? "unindexed")}${file?.page_count ? ` · ${num(file.page_count)} ${esc(file.page_kind)}s` : ""}${file?.error ? ` · <span style="color:var(--danger)">${esc(file.error)}</span>` : ""}</dd>
+            <dt>Label source</dt><dd>${file?.label_source ? badge(file.label_source) : "—"}</dd>
+            <dt>SHA-256</dt><dd><code>${esc(r.sha256)}</code></dd>
+            <dt>Original file</dt><dd>${esc(r.original_filename ?? r.file_path)}</dd>
+            <dt>Source</dt><dd><code>${esc(r.source_kind)}</code>${r.source_ref ? ` · ${esc(r.source_ref)}` : ""}</dd>
+            <dt>Created</dt><dd>${esc(r.created_at)}</dd>
+          </dl>
+          <form method="post" action="/admin/readings/${encodeURIComponent(r.uuid)}/archive" style="margin-top:12px">
+            <button type="submit" class="danger">Archive reading</button>
+          </form>
+        </section>
+      </div>
+    </div>
+
+    ${
+      outlineRows.length
+        ? `<section class="card">
+            <h2>Outline (${outlineRows.length})</h2>
+            <ul style="list-style:none;padding-left:0;margin:0;font-size:0.9rem">
+              ${outlineRows
+                .map(
+                  (o) => `<li style="padding:2px 0 2px ${(Math.max(1, o.level) - 1) * 16}px">
+                    ${readable && o.start_page !== null ? `<a href="/admin/readings/${encodeURIComponent(r.uuid)}/read#p=${o.start_page + 1}">${esc(o.title)}</a>` : esc(o.title)}
+                  </li>`,
+                )
+                .join("")}
+            </ul>
+          </section>`
+        : ""
+    }`;
+
+  return renderAdminPage({
+    title: shortTitle(eff.title, 48),
+    current: "/admin/readings",
+    actor,
+    notice: url.searchParams.get("notice"),
+    error: url.searchParams.get("error"),
+  }, body);
+}
+
+function buildReaderPages(stores: Stores, uuid: string, params: URLSearchParams): ReaderPagesResponse | null {
+  let resolved;
+  try {
+    resolved = resolveReading(stores, uuid);
+  } catch (err) {
+    if (err instanceof ToolError) return null;
+    throw err;
+  }
+  const { reading: r, effective: eff, file } = resolved;
+  if (!file || file.status !== "indexed" || !file.page_count) return null;
+
+  const pageCount = file.page_count;
+  const defaultCount = file.page_kind === "location" ? 40 : 4;
+  const maxCount = file.page_kind === "location" ? 120 : 20;
+  const { start, end } = readerRange(pageCount, params.get("start"), params.get("count") ?? defaultCount, maxCount);
+
+  const pageRows = stores.index
+    .prepare(
+      "SELECT page_index, label, section, separator_before, text FROM pages WHERE reading_uuid = ? AND page_index BETWEEN ? AND ? ORDER BY page_index ASC",
+    )
+    .all(r.uuid, start - 1, end - 1) as {
+    page_index: number;
+    label: string | null;
+    section: string | null;
+    separator_before: string | null;
+    text: string;
+  }[];
+
+  const outlineRows = stores.index
+    .prepare("SELECT level, title, start_page FROM outline WHERE reading_uuid = ? AND start_page IS NOT NULL ORDER BY ord ASC")
+    .all(r.uuid) as { level: number; title: string; start_page: number }[];
+
+  return {
+    title: eff.title,
+    authors: eff.authors.map((a) => (a.literal ? a.literal : [a.given, a.family].filter(Boolean).join(" "))).filter(Boolean),
+    page_count: pageCount,
+    page_kind: file.page_kind,
+    outline: outlineRows.map((o) => ({ level: o.level, title: o.title, page: o.start_page + 1 })),
+    start,
+    end,
+    pages: pageRows.map((p) => ({
+      page: p.page_index + 1,
+      label: labelToSend(p.label, file.label_source),
+      section: p.section,
+      text: p.text,
+      ...(p.separator_before !== null ? { separator_before: p.separator_before } : {}),
+    })),
+    quotes: [],
+    citekey: eff.citekey,
+    format: r.format,
+    label_source: file.label_source,
+  };
+}
+
+/** Handles `/admin/readings`, `/admin/readings/<uuid>`, `/read`, `/pages`, and edit POST routes. */
+export async function handleReadingsRoute(
+  req: IncomingMessage,
+  res: ServerResponse,
+  url: URL,
+  stores: Stores,
+  actor: string,
+): Promise<boolean> {
+  const pathname = url.pathname;
+  const method = (req.method ?? "GET").toUpperCase();
+
+  if (pathname === "/admin/readings" && method === "GET") {
+    sendHtml(res, 200, renderReadingsList(stores, url, actor));
+    return true;
+  }
+
+  const mRead = /^\/admin\/readings\/([^/]+)\/read$/.exec(pathname);
+  if (mRead && method === "GET") {
+    const id = decodeURIComponent(mRead[1]);
+    let resolved;
+    try {
+      resolved = resolveReading(stores, id);
+    } catch {
+      sendHtml(res, 404, renderAdminPage({ title: "Not found", current: "/admin/readings", actor }, `<p class="empty">Reading not found: <code>${esc(id)}</code></p>`));
+      return true;
+    }
+    if (!resolved.file || resolved.file.status !== "indexed" || !resolved.file.page_count) {
+      sendHtml(
+        res,
+        404,
+        renderAdminPage(
+          { title: "Not readable", current: "/admin/readings", actor },
+          `<p class="empty">This reading has no indexed text yet (status: ${esc(resolved.file?.status ?? "unindexed")}). <a href="/admin/readings/${encodeURIComponent(resolved.reading.uuid)}">Back to reading</a></p>`,
+        ),
+      );
+      return true;
+    }
+    if (resolved.reading.uuid !== id) {
+      redirect(res, `/admin/readings/${encodeURIComponent(resolved.reading.uuid)}/read`);
+      return true;
+    }
+    const html = renderAdminPage(
+      {
+        title: shortTitle(resolved.effective.title, 48),
+        current: "/admin/readings",
+        actor,
+        css: READER.css,
+        script: READER.script,
+      },
+      READER.body,
+    );
+    sendHtml(res, 200, html, READER_CSP);
+    return true;
+  }
+
+  const mPages = /^\/admin\/readings\/([^/]+)\/pages$/.exec(pathname);
+  if (mPages && method === "GET") {
+    const id = decodeURIComponent(mPages[1]);
+    const data = buildReaderPages(stores, id, url.searchParams);
+    if (!data) {
+      sendJson(res, 404, { error: "Reading not found or not indexed." });
+      return true;
+    }
+    sendJson(res, 200, data);
+    return true;
+  }
+
+  const mDetail = /^\/admin\/readings\/([^/]+)$/.exec(pathname);
+  if (mDetail && method === "GET") {
+    const id = decodeURIComponent(mDetail[1]);
+    const html = renderReadingDetail(stores, id, url, actor);
+    if (!html) {
+      sendHtml(res, 404, renderAdminPage({ title: "Not found", current: "/admin/readings", actor }, `<p class="empty">Reading not found: <code>${esc(id)}</code></p>`));
+      return true;
+    }
+    sendHtml(res, 200, html);
+    return true;
+  }
+
+  const mAction = /^\/admin\/readings\/([^/]+)\/(edit|zotero|labels|archive)$/.exec(pathname);
+  if (mAction && method === "POST") {
+    if (!sameOrigin(req)) {
+      sendJson(res, 403, { error: "Cross-site or non-same-origin POST rejected." });
+      return true;
+    }
+    const uuid = decodeURIComponent(mAction[1]);
+    const action = mAction[2];
+    const back = `/admin/readings/${encodeURIComponent(uuid)}`;
+
+    try {
+      const form = await readForm(req);
+
+      if (action === "edit") {
+        const resolved = resolveReading(stores, uuid);
+        const title = form.get("title")?.trim();
+        if (!title) throw new ToolError("Title is required.");
+        const rawAuthors = (form.get("authors") ?? "")
+          .split(/[;\n]+/)
+          .map((s) => s.trim())
+          .filter(Boolean);
+        const authors = rawAuthors.map(parseAuthorName).filter((a): a is NonNullable<typeof a> => a !== null);
+        const date = form.get("date")?.trim() || null;
+        const yearStr = form.get("year")?.trim() ?? "";
+        const year = yearStr ? Number(yearStr) : null;
+        if (year !== null && (!Number.isInteger(year) || year < 1000 || year > 2100)) {
+          throw new ToolError(`Invalid year: ${yearStr}`);
+        }
+        const venue = form.get("venue")?.trim() || null;
+        const itemUrl = form.get("url")?.trim() || null;
+        if (itemUrl) {
+          let parsed: URL;
+          try { parsed = new URL(itemUrl); } catch { throw new ToolError(`Invalid URL: ${itemUrl}`); }
+          if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+            throw new ToolError("URL must use http:// or https://.");
+          }
+        }
+        const itemType = form.get("item_type")?.trim() || resolved.reading.item_type;
+        const coverage = (form.get("coverage")?.trim() === "excerpt" ? "excerpt" : "full") as Coverage;
+        const excerptRange = coverage === "excerpt" ? form.get("excerpt_range")?.trim() || null : null;
+        const pagesRange = form.get("pages_range")?.trim() || null;
+        const notes = form.get("notes")?.trim() || null;
+        const ts = now();
+
+        stores.data.transaction(() => {
+          stores.data
+            .prepare(`
+              UPDATE readings SET
+                title = ?, authors = ?, date = ?, year = ?, venue = ?, url = ?, item_type = ?,
+                coverage = ?, excerpt_range = ?, pages_range = ?, notes = ?, updated_at = ?
+              WHERE uuid = ?
+            `)
+            .run(
+              title,
+              JSON.stringify(authors),
+              date,
+              year,
+              venue,
+              itemUrl,
+              itemType,
+              coverage,
+              excerptRange,
+              pagesRange,
+              notes,
+              ts,
+              resolved.reading.uuid,
+            );
+          recordChange(stores.data, {
+            kind: "reading_edited",
+            source: "admin",
+            reading_uuid: resolved.reading.uuid,
+            title,
+            detail: `type=${itemType}, coverage=${coverage}`,
+            actor,
+          });
+        })();
+        redirect(res, `${back}?notice=${encodeURIComponent("Saved metadata.")}`);
+        return true;
+      }
+
+      if (action === "zotero") {
+        const sub = form.get("action") ?? "";
+        if (sub === "pin_citekey") {
+          const ck = form.get("citekey")?.trim();
+          if (!ck) throw new ToolError("Enter a citekey to pin.");
+          pinCitekey(stores, { reading: uuid, citekey: ck, actor });
+          redirect(res, `${back}?notice=${encodeURIComponent(`Pinned citekey ${ck}.`)}`);
+          return true;
+        }
+        if (sub === "clear_citekey") {
+          pinCitekey(stores, { reading: uuid, clear: true, actor });
+          redirect(res, `${back}?notice=${encodeURIComponent("Cleared pinned citekey.")}`);
+          return true;
+        }
+        if (sub === "link") {
+          const zKey = form.get("zotero_key")?.trim();
+          if (!zKey) throw new ToolError("Enter a Zotero item key.");
+          const relation = (form.get("relation") === "excerpt_of" ? "excerpt_of" : "same") as ZoteroRelation;
+          pinCitekey(stores, { reading: uuid, zotero_key: zKey, relation, actor });
+          redirect(res, `${back}?notice=${encodeURIComponent(`Linked Zotero item ${zKey.toUpperCase()} (${relation}).`)}`);
+          return true;
+        }
+        if (sub === "unlink") {
+          const zKey = form.get("unlink_key")?.trim();
+          if (!zKey) throw new ToolError("Missing Zotero key to unlink.");
+          pinCitekey(stores, { reading: uuid, unlink_zotero_key: zKey, actor });
+          redirect(res, `${back}?notice=${encodeURIComponent(`Unlinked Zotero item ${zKey}.`)}`);
+          return true;
+        }
+        throw new ToolError("Unknown Zotero action.");
+      }
+
+      if (action === "labels") {
+        const mode = form.get("mode") ?? "";
+        if (mode === "unpaginated") {
+          pinPageLabels(stores, { reading: uuid, unpaginated: true, actor });
+          redirect(res, `${back}?notice=${encodeURIComponent("Marked PDF unpaginated.")}`);
+          return true;
+        }
+        if (mode === "clear") {
+          pinPageLabels(stores, { reading: uuid, clear: true, actor });
+          redirect(res, `${back}?notice=${encodeURIComponent("Cleared page-label pin.")}`);
+          return true;
+        }
+        const filePage = Number(form.get("file_page"));
+        const pageLabel = form.get("page_label")?.trim() ?? "";
+        pinPageLabels(stores, { reading: uuid, ranges: [{ file_page: filePage, page_label: pageLabel }], actor });
+        redirect(res, `${back}?notice=${encodeURIComponent(`Pinned file page ${filePage} = "${pageLabel}".`)}`);
+        return true;
+      }
+
+      if (action === "archive") {
+        const resolved = resolveReading(stores, uuid);
+        const ts = now();
+        stores.data.transaction(() => {
+          const fRow = stores.data
+            .prepare("SELECT status, detail FROM intake WHERE ident = ?")
+            .get(filingIdent(resolved.reading.uuid)) as { status: string; detail: string | null } | undefined;
+          if (fRow?.status === "prepared") {
+            const prevKey = preparedCalls(fRow.detail).citekey;
+            if (prevKey) releaseCitekey(stores, prevKey);
+          }
+          stores.data.prepare("DELETE FROM citekey_reservations WHERE lower(reading_uuid) = lower(?)").run(resolved.reading.uuid);
+          stores.data
+            .prepare("UPDATE intake SET status = 'dismissed', updated_by = ?, updated_at = ? WHERE lower(reading_uuid) = lower(?) AND status IN ('review', 'prepared', 'pending')")
+            .run(actor, ts, resolved.reading.uuid);
+          stores.data.prepare("UPDATE readings SET status = 'archived', updated_at = ? WHERE uuid = ?").run(ts, resolved.reading.uuid);
+          recordChange(stores.data, {
+            kind: "reading_archived",
+            source: "admin",
+            reading_uuid: resolved.reading.uuid,
+            title: resolved.effective.title,
+            actor,
+          });
+        })();
+        stores.index.transaction(() => {
+          stores.index.prepare("DELETE FROM passages WHERE reading_uuid = ?").run(resolved.reading.uuid);
+          stores.index.prepare("DELETE FROM pages WHERE reading_uuid = ?").run(resolved.reading.uuid);
+          stores.index.prepare("DELETE FROM outline WHERE reading_uuid = ?").run(resolved.reading.uuid);
+          stores.index.prepare("DELETE FROM files WHERE reading_uuid = ?").run(resolved.reading.uuid);
+        })();
+        redirect(res, `/admin/readings?notice=${encodeURIComponent(`Archived "${resolved.effective.title}".`)}`);
+        return true;
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      redirect(res, `${back}?error=${encodeURIComponent(msg)}`);
+      return true;
+    }
+  }
+
+  return false;
+}

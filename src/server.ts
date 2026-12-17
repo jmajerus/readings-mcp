@@ -8,6 +8,9 @@ import { SERVER_VERSION, createMcpServer } from "./mcp.js";
 import { type Stores, ToolError, cslAnswer, readingsFeed, readingsStatus } from "./readings.js";
 import { refresh } from "./refresh.js";
 import { handleIntakeRoute } from "./web/intake.js";
+import { FAVICON } from "./web/layout.js";
+import { handleOpsRoute } from "./web/ops.js";
+import { handleReadingsRoute } from "./web/readings.js";
 
 const LAN_HOSTS = ["readings-mcp.localdomain", "readings-mcp"];
 
@@ -56,6 +59,12 @@ export function createHttpServer(
       const pathname = url.pathname;
       const method = (req.method ?? "GET").toUpperCase();
 
+      if (pathname === "/favicon.svg" && method === "GET") {
+        res.writeHead(200, { "content-type": "image/svg+xml; charset=utf-8", "cache-control": "public, max-age=86400" });
+        res.end(FAVICON);
+        return;
+      }
+
       if (pathname === "/health" && method === "GET") {
         const st = readingsStatus(stores);
         const filesCount = Number(stores.index.prepare("SELECT COUNT(*) FROM files").pluck().get());
@@ -72,9 +81,16 @@ export function createHttpServer(
       const who = await authorizeRequest(req, pathname, accessConfig);
       const actor = who.via === "access" ? (who.email ?? who.subject) : "lan";
 
-      if (pathname === "/admin/intake" || pathname.startsWith("/admin/intake/")) {
-        const handled = await handleIntakeRoute(req, res, url, stores, actor);
-        if (handled) return;
+      if (pathname === "/" && method === "GET") {
+        res.writeHead(302, { location: "/admin" });
+        res.end();
+        return;
+      }
+
+      if (pathname === "/admin" || pathname.startsWith("/admin/")) {
+        if (await handleIntakeRoute(req, res, url, stores, actor)) return;
+        if (await handleReadingsRoute(req, res, url, stores, actor)) return;
+        if (await handleOpsRoute(req, res, url, stores, actor)) return;
       }
 
       // Suite LAN-only APIs: return 404 when accessed via Cloudflare Access tunnel.
