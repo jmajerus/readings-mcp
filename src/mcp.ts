@@ -1,6 +1,9 @@
 import { readFileSync } from "node:fs";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
+import { captureUrl } from "./capture.js";
+import { parseAuthorName } from "./extract/types.js";
+import { fileReading, intakeWorklist } from "./filing.js";
 import {
   type Stores,
   ToolError,
@@ -203,6 +206,87 @@ export function createMcpServer(stores: Stores, options: { actor?: string | null
     async (args) => {
       try {
         return jsonResult(pinCitekey(stores, { ...args, actor: options.actor }));
+      } catch (err) {
+        return errorResult(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    "capture_url",
+    {
+      description:
+        "Fetch a public http/https web URL (SSRF-safe), archive its raw HTML/Markdown/PDF untouched in readings-mcp, extract Readability + OpenGraph/JSON-LD metadata, and index immediately for reading and citing.",
+      inputSchema: {
+        url: z.string().url().describe("Public http:// or https:// URL to capture."),
+        title: z.string().optional().describe("Optional title override."),
+        authors: z.array(z.string()).optional().describe("Optional author names override."),
+        date: z.string().optional().describe("Optional publication date override (ISO YYYY-MM-DD or YYYY)."),
+        venue: z.string().optional().describe("Optional publication/site name override."),
+        item_type: z.string().optional().describe("Optional Zotero itemType override (e.g. blogPost, magazineArticle, webpage)."),
+        force: z.boolean().optional().describe("Archive a fresh snapshot even if this URL was captured previously."),
+      },
+    },
+    async (args) => {
+      try {
+        const authors = args.authors?.map(parseAuthorName).filter((a): a is NonNullable<typeof a> => a !== null);
+        return jsonResult(
+          await captureUrl(stores, {
+            url: args.url,
+            title: args.title,
+            authors,
+            date: args.date ?? null,
+            venue: args.venue ?? null,
+            item_type: args.item_type,
+            force: args.force,
+            actor: options.actor,
+          }),
+        );
+      } catch (err) {
+        return errorResult(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    "intake_worklist",
+    {
+      description:
+        "List unfiled readings, auto-ingested upload drops awaiting metadata review, prepared/stalled Zotero filings, upload folder status, and failed URL captures.",
+      inputSchema: {
+        state: z
+          .enum(["unfiled", "needs_metadata", "review", "prepared", "sending", "stalled", "sent", "filed", "skipped"])
+          .optional()
+          .describe("Filter worklist by state."),
+        source_kind: z.enum(["upload", "url", "paperless", "cli"]).optional().describe("Filter by ingest source."),
+        limit: z.number().int().min(1).max(200).optional().describe("Maximum readings to return (default 50)."),
+      },
+    },
+    async (args) => {
+      try {
+        return jsonResult(intakeWorklist(stores, args));
+      } catch (err) {
+        return errorResult(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    "file_reading",
+    {
+      description:
+        "Prepare zotero-mcp calls (zotero_add_item with inline CSL JSON + attach_mode='none', Reading-ID in Extra, and minted/pinned citekey) for one or more readings. Never writes to Zotero directly; returns the calls for owner approval or /admin/intake.",
+      inputSchema: {
+        readings: z.array(z.string()).min(1).describe("List of reading references (reading:<uuid>, bare UUID, or citekey)."),
+        collection: z.string().optional().describe("Target Zotero collection (defaults to READINGS_STAGING_COLLECTION)."),
+        skip: z.boolean().optional().describe("Set true to mark these readings as skipped from Zotero filing."),
+        reason: z.string().optional().describe("Optional reason when skip=true."),
+        force: z.boolean().optional().describe("Re-prepare calls even if already prepared (ignored if sending/sent)."),
+      },
+    },
+    async (args) => {
+      try {
+        return jsonResult(fileReading(stores, { ...args, actor: options.actor }));
       } catch (err) {
         return errorResult(err);
       }

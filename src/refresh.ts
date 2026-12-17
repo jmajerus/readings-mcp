@@ -1,6 +1,7 @@
 import { now } from "./db.js";
 import { indexReadings, type IndexSummary } from "./indexer.js";
 import type { Stores } from "./readings.js";
+import { scanUploads, type UploadScanSummary } from "./uploads.js";
 import { syncZoteroMirror, type ZoteroSyncSummary } from "./zotero.js";
 
 export interface RefreshSummary {
@@ -9,19 +10,22 @@ export interface RefreshSummary {
   finished_at: string;
   ms: number;
   zotero: ZoteroSyncSummary | { skipped: true; error?: string };
+  uploads: UploadScanSummary;
   index: IndexSummary;
 }
 
 let inFlight: Promise<RefreshSummary> | null = null;
 
 /**
- * Runs one full refresh pass: syncs the Zotero mirror slice from holdings-mcp (non-fatal if
- * holdings-mcp is unreachable so local readings always stay indexable), indexes all active
- * readings whose files or extractor versions changed, and logs the run in `refresh_runs`.
+ * Runs one full refresh pass:
+ * 1. Syncs the Zotero mirror slice from holdings-mcp (non-fatal if unreachable).
+ * 2. Scans `READINGS_UPLOAD_DIR` and auto-ingests any settled new files.
+ * 3. Indexes all active readings whose files or extractor versions changed.
+ * 4. Logs the run in `refresh_runs`.
  */
 export async function refresh(
   stores: Stores,
-  options: { trigger?: string; force?: boolean; skipZotero?: boolean } = {},
+  options: { trigger?: string; force?: boolean; skipZotero?: boolean; skipUploads?: boolean } = {},
 ): Promise<RefreshSummary> {
   if (inFlight && !options.force) return inFlight;
 
@@ -52,6 +56,15 @@ export async function refresh(
       }
     }
 
+    let uploads: UploadScanSummary = { scanned: 0, ingested: 0, deduplicated: 0, errors: [] };
+    if (!options.skipUploads) {
+      uploads = await scanUploads(stores, { skipIndex: true });
+      if (uploads.error) logs.push(`uploads: error (${uploads.error})`);
+      else if (uploads.scanned > 0) {
+        logs.push(`uploads: scanned=${uploads.scanned}, ingested=${uploads.ingested}, dedup=${uploads.deduplicated}, errors=${uploads.errors.length}`);
+      }
+    }
+
     const index = await indexReadings(stores.data, stores.index, {
       filesDir: stores.config.filesDir,
       pandocPath: stores.config.pandocPath,
@@ -67,7 +80,7 @@ export async function refresh(
 
     stores.index.prepare(`
       INSERT INTO refresh_runs (trigger, started_at, finished_at, ms, zotero_fetched, indexed, ingested, failed, error, log)
-      VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       trigger,
       startedAt,
@@ -75,12 +88,13 @@ export async function refresh(
       ms,
       zoteroFetched,
       index.indexed,
-      index.errors.length,
-      zoteroError,
+      uploads.ingested,
+      index.errors.length + uploads.errors.length,
+      zoteroError ?? uploads.error ?? null,
       logs.join("\n"),
     );
 
-    return { trigger, started_at: startedAt, finished_at: finishedAt, ms, zotero, index };
+    return { trigger, started_at: startedAt, finished_at: finishedAt, ms, zotero, uploads, index };
   };
 
   const promise = run().finally(() => {

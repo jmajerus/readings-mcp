@@ -7,6 +7,7 @@ import { AccessError, authorizeRequest, requestAccessConfig, type RequestAccessC
 import { SERVER_VERSION, createMcpServer } from "./mcp.js";
 import { type Stores, ToolError, cslAnswer, readingsFeed, readingsStatus } from "./readings.js";
 import { refresh } from "./refresh.js";
+import { handleIntakeRoute } from "./web/intake.js";
 
 const LAN_HOSTS = ["readings-mcp.localdomain", "readings-mcp"];
 
@@ -69,6 +70,12 @@ export function createHttpServer(
       }
 
       const who = await authorizeRequest(req, pathname, accessConfig);
+      const actor = who.via === "access" ? (who.email ?? who.subject) : "lan";
+
+      if (pathname === "/admin/intake" || pathname.startsWith("/admin/intake/")) {
+        const handled = await handleIntakeRoute(req, res, url, stores, actor);
+        if (handled) return;
+      }
 
       // Suite LAN-only APIs: return 404 when accessed via Cloudflare Access tunnel.
       if (pathname.startsWith("/api/")) {
@@ -117,7 +124,6 @@ export function createHttpServer(
           return;
         }
         const body = await readJsonBody(req);
-        const actor = who.via === "access" ? (who.email ?? who.subject) : "lan";
         const mcpServer = createMcpServer(stores, { actor });
         const transport = new StreamableHTTPServerTransport({
           sessionIdGenerator: undefined,
