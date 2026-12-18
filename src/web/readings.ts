@@ -1,4 +1,6 @@
+import { createReadStream, existsSync, statSync } from "node:fs";
 import type { IncomingMessage, ServerResponse } from "node:http";
+import { basename } from "node:path";
 import { labelToSend } from "@jmajerus/pdf-text";
 import { type ReaderAdjustRequest, type ReaderPagesResponse, readerParts, readerRange } from "@jmajerus/reader";
 import { reanchorAnchors } from "../anchors.js";
@@ -14,9 +16,11 @@ import {
   recordChange,
 } from "../db.js";
 import { extractYear, formatAuthorsForInput, parseAuthorName, splitAuthorsInput } from "../extract/types.js";
+import { absoluteFilePath } from "../files.js";
 import { filingIdent } from "../filing.js";
-import { getOcrJob, isOcrAvailable, isOcrRunning, startReadingOcr } from "../ocr.js";
+import { activeReadingOp, getOcrJob, isOcrAvailable, startReadingOcr } from "../ocr.js";
 import { isExcludedByZoteroTag } from "../public/snapshot.js";
+import { parseQualityReport, type QualityRating } from "../quality.js";
 import {
   type Stores,
   ToolError,
@@ -26,7 +30,10 @@ import {
   resolveReading,
 } from "../readings.js";
 import { QuoteMcpError, adjustReaderQuote, readerQuotes, saveReaderQuote } from "../quoteMcp.js";
+import { replaceReadingFileStream } from "../uploads.js";
+import { RECOMMENDED_GEMINI_MODELS, clearVisionTranscription, startVisionOcr } from "../visionOcr.js";
 import { preparedCalls, sendState } from "../zoteroMcp.js";
+import { streamMultipartFile } from "./intake.js";
 import {
   badge,
   cspWithScript,
@@ -77,6 +84,25 @@ const zoteroLibraryPath = (lib: string) => (lib.startsWith("groups/") ? lib : "l
 const zoteroSelectUrl = (s: Stores, key: string) =>
   `zotero://select/${zoteroLibraryPath(s.config.zotero.library)}/items/${encodeURIComponent(key)}`;
 
+const FORMAT_MIME: Record<string, string> = {
+  pdf: "application/pdf",
+  html: "text/html; charset=utf-8",
+  md: "text/markdown; charset=utf-8",
+  epub: "application/epub+zip",
+  docx: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+};
+
+function safeDownloadFilename(raw: string | null | undefined, uuid: string, format: string): string {
+  const base = raw ? basename(raw).replace(/[^\x20-\x7e]+/g, "_").replace(/["\\;]/g, "_").trim() : "";
+  return base && base !== "." && base !== ".." ? base : `${uuid}.${format}`;
+}
+
+function qualityBadge(rating: QualityRating): string {
+  if (rating === "clean") return badge("clean", "good");
+  if (rating === "fair") return badge("fair", "warn");
+  return badge("noisy", "bad");
+}
+
 function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
@@ -92,6 +118,7 @@ function renderReadingsList(stores: Stores, url: URL, actor: string): string {
   const linked = url.searchParams.get("linked")?.trim() ?? "";
   const labelSource = url.searchParams.get("label_source")?.trim() ?? "";
   const indexStatus = url.searchParams.get("index_status")?.trim() ?? "";
+  const qualityFilter = url.searchParams.get("quality")?.trim() ?? "";
   const yearParam = url.searchParams.get("year")?.trim() ?? "";
   const pageNum = Math.max(1, Number(url.searchParams.get("page") ?? "1") || 1);
   const perPage = 50;
@@ -124,12 +151,13 @@ function renderReadingsList(stores: Stores, url: URL, actor: string): string {
     .map((r) => {
       const eff = resolveEffectiveReading(stores.data, stores.index, r);
       const file = filesMap.get(r.uuid.toLowerCase()) ?? null;
+      const quality = parseQualityReport(file?.quality);
       if (eff.venue) allVenues.add(eff.venue);
       allTypes.add(eff.itemType);
       if (eff.year) allYears.add(eff.year);
-      return { r, eff, file };
+      return { r, eff, file, quality };
     })
-    .filter(({ r, eff, file }) => {
+    .filter(({ r, eff, file, quality }) => {
       if (fmt && r.format !== fmt) return false;
       if (itemType && eff.itemType !== itemType) return false;
       if (venue && (eff.venue ?? "") !== venue) return false;
@@ -138,6 +166,7 @@ function renderReadingsList(stores: Stores, url: URL, actor: string): string {
       if (linked === "unfiled" && eff.links.length > 0) return false;
       if (labelSource && (file?.label_source ?? "none") !== labelSource) return false;
       if (indexStatus && (file?.status ?? "unindexed") !== indexStatus) return false;
+      if (qualityFilter && (quality?.rating ?? "") !== qualityFilter) return false;
       if (yearParam && String(eff.year ?? "") !== yearParam) return false;
       if (q) {
         const ql = q.toLowerCase();
@@ -187,17 +216,21 @@ function renderReadingsList(stores: Stores, url: URL, actor: string): string {
       ${option("", "All index states", indexStatus)}
       ${["indexed", "no_text", "failed", "missing", "unindexed"].map((s) => option(s, s, indexStatus)).join("")}
     </select>
+    <select name="quality">
+      ${option("", "All quality", qualityFilter)}
+      ${["noisy", "fair", "clean"].map((s) => option(s, s, qualityFilter)).join("")}
+    </select>
     <select name="year">
       ${option("", "All years", yearParam)}
       ${[...allYears].sort((a, b) => b - a).map((y) => option(String(y), String(y), yearParam)).join("")}
     </select>
     <button type="submit" class="primary">Filter</button>
-    ${q || fmt || itemType || venue || coverage || linked || labelSource || indexStatus || yearParam ? `<a href="/admin/readings">Reset</a>` : ""}
+    ${q || fmt || itemType || venue || coverage || linked || labelSource || indexStatus || qualityFilter || yearParam ? `<a href="/admin/readings">Reset</a>` : ""}
   </form>`;
 
   const tableRows = slice.length
     ? slice
-        .map(({ r, eff, file }) => {
+        .map(({ r, eff, file, quality }) => {
           const readable = file?.status === "indexed" && (file.page_count ?? 0) > 0;
           return `<tr>
             <td>
@@ -208,12 +241,13 @@ function renderReadingsList(stores: Stores, url: URL, actor: string): string {
             <td><code>${esc(r.format)}</code><div class="note">${esc(eff.itemType)}</div></td>
             <td class="num">${file?.page_count !== null && file?.page_count !== undefined ? num(file.page_count) : "—"}<div class="note">${esc(file?.page_kind ?? "")}</div></td>
             <td>${file?.label_source ? badge(file.label_source) : badge(file?.status ?? "unindexed", "warn")}</td>
+            <td>${quality ? `${qualityBadge(quality.rating)}<div class="note">${quality.score}/100${quality.ocr_provenance ? ` · ${esc(quality.ocr_provenance)}` : ""}</div>` : `<span class="note">—</span>`}</td>
             <td>${eff.links.length ? eff.links.map((l) => `${badge(l.relation === "excerpt_of" ? "excerpt_of" : "filed", "good")} <code>${esc(l.zotero_key)}</code>`).join("<br>") : badge("unfiled", "warn")}</td>
             <td>${readable ? `<a href="/admin/readings/${encodeURIComponent(r.uuid)}/read">Read</a>` : file?.status === "no_text" ? badge("no text", "warn") : file?.status === "failed" || file?.status === "missing" ? badge(file.status, "bad") : `<span class="note">${esc(file?.status ?? "unindexed")}</span>`}</td>
           </tr>`;
         })
         .join("")
-    : `<tr><td colspan="6" class="empty">No readings match these filters.</td></tr>`;
+    : `<tr><td colspan="7" class="empty">No readings match these filters.</td></tr>`;
 
   const pageHref = (p: number) => {
     const next = new URLSearchParams(url.searchParams);
@@ -234,7 +268,7 @@ function renderReadingsList(stores: Stores, url: URL, actor: string): string {
     ${filterBar}
     <div class="scroll">
       <table>
-        <thead><tr><th>Reading</th><th>Format</th><th class="num">Pages</th><th>Labels</th><th>Zotero</th><th></th></tr></thead>
+        <thead><tr><th>Reading</th><th>Format</th><th class="num">Pages</th><th>Labels</th><th>Quality</th><th>Zotero</th><th></th></tr></thead>
         <tbody>${tableRows}</tbody>
       </table>
     </div>
@@ -264,7 +298,7 @@ function renderReadingDetail(stores: Stores, uuid: string, url: URL, actor: stri
     | { ranges: string; unpaginated: number }
     | undefined;
   const numbering = file?.numbering ? (JSON.parse(file.numbering) as { inferred?: { suggested_pin?: { file_page: number; page_label: string } }; unpaginated_hint?: boolean; notes?: string[] }) : null;
-  const quality = file?.quality ? (JSON.parse(file.quality) as { unreadable_chars?: number; dropped_ligatures?: { ligature: string; words_affected: number }[] }) : null;
+  const quality = parseQualityReport(file?.quality);
 
   // Recent/searchable Zotero items for autocomplete datalist (books & articles)
   const zotChoices = stores.index
@@ -292,7 +326,6 @@ function renderReadingDetail(stores: Stores, uuid: string, url: URL, actor: stri
             ${numbering?.unpaginated_hint ? " · <strong>unpaginated_hint</strong> (check a page before pinning)" : ""}
           </p>
           ${numbering?.inferred?.suggested_pin ? `<p class="note">Inferred suggestion: file page <code>${numbering.inferred.suggested_pin.file_page}</code> = printed <code>${esc(numbering.inferred.suggested_pin.page_label)}</code></p>` : ""}
-          ${quality ? `<p class="note">Text quality: ${quality.unreadable_chars ?? 0} unreadable chars, ${(quality.dropped_ligatures ?? []).length} dropped ligature classes</p>` : ""}
           <form method="post" action="/admin/readings/${encodeURIComponent(r.uuid)}/labels" class="actions">
             <label class="note">File page <input type="number" name="file_page" min="1" max="${file?.page_count ?? 9999}" value="${numbering?.inferred?.suggested_pin?.file_page ?? 1}" style="width:80px"></label>
             <label class="note">Printed label <input type="text" name="page_label" value="${esc(numbering?.inferred?.suggested_pin?.page_label ?? "1")}" placeholder="e.g. 82 or xii" style="width:110px"></label>
@@ -313,11 +346,15 @@ function renderReadingDetail(stores: Stores, uuid: string, url: URL, actor: stri
 
   const ocrJob = getOcrJob(r.uuid);
   const ocrAvailable = r.format === "pdf" && isOcrAvailable(stores.config.ocrPath);
+  const geminiCfg = stores.config.gemini;
+  const geminiModels = geminiCfg
+    ? Array.from(new Set([geminiCfg.model, ...RECOMMENDED_GEMINI_MODELS]))
+    : [];
 
   const ocrBanner =
     ocrJob?.status === "running"
       ? `<div class="banner warn">
-          <strong>OCR is running in the background</strong> (started ${esc(ocrJob.started_at.slice(11, 19))} UTC).
+          <strong>${ocrJob.engine === "gemini" ? `Gemini Vision OCR (${esc(ocrJob.model ?? "gemini")})` : "Local OCR"} is running in the background</strong>${ocrJob.progress ? ` — ${esc(ocrJob.progress)}` : ""} (started ${esc(ocrJob.started_at.slice(11, 19))} UTC).
           Refresh this page in a few seconds to check progress.
           <div style="margin-top:8px"><a class="button" href="/admin/readings/${encodeURIComponent(r.uuid)}">Refresh status</a></div>
         </div>`
@@ -326,6 +363,62 @@ function renderReadingDetail(stores: Stores, uuid: string, url: URL, actor: stri
         : ocrJob?.status === "done" && ocrJob.message && !url.searchParams.get("notice")
           ? `<div class="banner ${file?.status === "indexed" && !ocrJob.public_error ? "ok" : "warn"}">${esc(ocrJob.message)}</div>`
           : "";
+
+  const qualityCard =
+    quality || (r.format === "pdf" && geminiCfg)
+      ? `<section class="card">
+          <h2>Text Quality &amp; Transcription</h2>
+          ${
+            quality
+              ? `<p class="note">
+                  ${qualityBadge(quality.rating)} <strong>${quality.score}/100</strong>
+                  ${quality.ocr_provenance ? ` · source: <code>${esc(quality.ocr_provenance)}</code>` : ""}
+                  · ${num(quality.words_checked)} words checked, ${num(quality.suspect_count)} suspect (${(quality.suspect_rate * 100).toFixed(1)}%)
+                  ${quality.unreadable_chars ? ` · ${num(quality.unreadable_chars)} unreadable chars` : ""}
+                  ${quality.dropped_ligature_words ? ` · ${num(quality.dropped_ligature_words)} dropped-ligature words` : ""}
+                </p>
+                ${
+                  quality.worst_pages.length
+                    ? `<p class="note">Noisiest pages: ${quality.worst_pages
+                        .map((p) => `p.&nbsp;${p.page}${p.label ? ` (${esc(p.label)})` : ""}: ${p.suspects}`)
+                        .join(" · ")}</p>`
+                    : ""
+                }
+                ${
+                  quality.suspect_samples.length
+                    ? `<p class="note">Sample suspect tokens: ${quality.suspect_samples
+                        .map((s) => `<code>${esc(s.token)}</code> (p.&nbsp;${s.page})`)
+                        .join(", ")}</p>`
+                    : ""
+                }`
+              : `<p class="note">No indexed text yet.</p>`
+          }
+          ${
+            quality?.transcription
+              ? `<p class="note">
+                  Active canonical transcription: <code>${esc(quality.transcription.engine)}${quality.transcription.model ? ` / ${esc(quality.transcription.model)}` : ""}</code>
+                  (${num(quality.transcription.pages)} pages, saved ${esc(quality.transcription.created_at.slice(0, 16).replace("T", " "))} UTC).
+                </p>
+                <form method="post" action="/admin/readings/${encodeURIComponent(r.uuid)}/clear-transcription" class="actions">
+                  <button type="submit"${ocrJob?.status === "running" ? " disabled" : ""}>Revert to PDF text</button>
+                </form>`
+              : ""
+          }
+          ${
+            r.format === "pdf" && geminiCfg && ocrJob?.status !== "running"
+              ? `<form method="post" action="/admin/readings/${encodeURIComponent(r.uuid)}/vision-ocr" class="actions" style="margin-top:10px">
+                  <select name="model" aria-label="Gemini model">
+                    ${geminiModels.map((m) => `<option value="${esc(m)}"${m === geminiCfg.model ? " selected" : ""}>${esc(m)}</option>`).join("")}
+                  </select>
+                  <button type="submit" class="${quality?.rating === "noisy" || quality?.rating === "fair" || file?.status === "no_text" ? "primary" : ""}">Transcribe with Gemini Vision</button>
+                </form>
+                <p class="note">Renders each PDF page as an image and transcribes verbatim into <code>data.db</code>, preserving printed page boundaries and keeping the original PDF untouched.</p>`
+              : r.format === "pdf" && !geminiCfg && (quality?.rating === "noisy" || quality?.rating === "fair")
+                ? `<p class="note">Set <code>GEMINI_API_KEY</code> (or <code>READINGS_GEMINI_API_KEY</code>) to enable one-click Gemini Vision transcription, or upload a cleaner copy under File &amp; Provenance below.</p>`
+                : ""
+          }
+        </section>`
+      : "";
 
   const noTextNotice =
     file?.status === "no_text" && ocrJob?.status !== "running"
@@ -467,6 +560,8 @@ function renderReadingDetail(stores: Stores, uuid: string, url: URL, actor: stri
 
         ${labelsCard}
 
+        ${qualityCard}
+
         <section class="card">
           <h2>File &amp; Provenance</h2>
           <dl class="entry">
@@ -478,8 +573,16 @@ function renderReadingDetail(stores: Stores, uuid: string, url: URL, actor: stri
             <dt>Source</dt><dd><code>${esc(r.source_kind)}</code>${r.source_ref ? ` · ${esc(r.source_ref)}` : ""}</dd>
             <dt>Created</dt><dd>${esc(r.created_at)}</dd>
           </dl>
+          <div class="actions" style="margin-top:12px">
+            <a class="button" href="/admin/readings/${encodeURIComponent(r.uuid)}/file">Download file</a>
+          </div>
+          <form method="post" action="/admin/readings/${encodeURIComponent(r.uuid)}/replace" enctype="multipart/form-data" class="actions" style="margin-top:10px">
+            <input type="file" name="file" accept=".pdf,.html,.htm,.md,.markdown,.epub,.docx" required style="flex:1;min-width:180px">
+            <button type="submit"${ocrJob?.status === "running" ? " disabled" : ""}>Replace file in place</button>
+          </form>
+          <p class="note">Replaces this reading's file while keeping its UUID, metadata, Zotero links, and permalink, then re-indexes and re-anchors quotes.</p>
           <form method="post" action="/admin/readings/${encodeURIComponent(r.uuid)}/archive" style="margin-top:12px">
-            <button type="submit" class="danger">Archive reading</button>
+            <button type="submit" class="danger"${ocrJob?.status === "running" ? " disabled" : ""}>Archive reading</button>
           </form>
         </section>
       </div>
@@ -728,6 +831,71 @@ export async function handleReadingsRoute(
     return true;
   }
 
+  const mFile = /^\/admin\/readings\/([^/]+)\/file$/.exec(pathname);
+  if (mFile && method === "GET") {
+    const id = decodeURIComponent(mFile[1]);
+    let resolved;
+    try {
+      resolved = resolveReading(stores, id);
+    } catch {
+      sendHtml(res, 404, renderAdminPage({ title: "Not found", current: "/admin/readings", actor }, `<p class="empty">Reading not found: <code>${esc(id)}</code></p>`));
+      return true;
+    }
+    const r = resolved.reading;
+    const abs = absoluteFilePath(stores.config.filesDir, r.file_path);
+    if (!existsSync(abs)) {
+      sendHtml(res, 404, renderAdminPage({ title: "Missing file", current: "/admin/readings", actor }, `<p class="empty">Stored file is missing on disk.</p>`));
+      return true;
+    }
+    const stat = statSync(abs);
+    const dlName = safeDownloadFilename(r.original_filename, r.uuid, r.format);
+    res.writeHead(200, {
+      "content-type": FORMAT_MIME[r.format] ?? "application/octet-stream",
+      "content-length": String(stat.size),
+      "content-disposition": `attachment; filename="${dlName}"`,
+      "x-content-type-options": "nosniff",
+      "cache-control": "no-store",
+    });
+    const rs = createReadStream(abs);
+    rs.on("error", () => {
+      if (!res.headersSent) res.writeHead(500);
+      res.end();
+    });
+    rs.pipe(res);
+    return true;
+  }
+
+  const mReplace = /^\/admin\/readings\/([^/]+)\/replace$/.exec(pathname);
+  if (mReplace && method === "POST") {
+    if (!sameOrigin(req)) {
+      sendJson(res, 403, { error: "Cross-site or non-same-origin POST rejected." });
+      return true;
+    }
+    const uuid = decodeURIComponent(mReplace[1]);
+    const back = `/admin/readings/${encodeURIComponent(uuid)}`;
+    try {
+      const ct = String(req.headers["content-type"] ?? "");
+      if (!ct.toLowerCase().includes("multipart/form-data")) {
+        throw new ToolError("Expected multipart/form-data file upload.", "bad_upload");
+      }
+      const replaced = await streamMultipartFile(req, ct, (filename, stream) =>
+        replaceReadingFileStream(stores, uuid, filename, stream, actor),
+      );
+      const canonicalBack = `/admin/readings/${encodeURIComponent(replaced.uuid)}`;
+      const parts = [
+        replaced.changed ? `Replaced file (${replaced.format.toUpperCase()}, ${formatBytes(replaced.bytes)}) and re-indexed.` : "Uploaded file matches current bytes; re-indexed.",
+      ];
+      if (replaced.anchors_reanchored > 0) parts.push(`${replaced.anchors_reanchored} quote anchor(s) re-anchored.`);
+      if (replaced.anchors_orphaned > 0) parts.push(`${replaced.anchors_orphaned} quote anchor(s) orphaned.`);
+      if (replaced.public_error) parts.push(`Public catalogue refresh failed: ${replaced.public_error}`);
+      const qKey = replaced.public_error ? "error" : "notice";
+      redirect(res, `${canonicalBack}?${qKey}=${encodeURIComponent(parts.join(" "))}`);
+    } catch (err) {
+      redirect(res, `${back}?error=${encodeURIComponent(err instanceof Error ? err.message : String(err))}`);
+    }
+    return true;
+  }
+
   const mDetail = /^\/admin\/readings\/([^/]+)$/.exec(pathname);
   if (mDetail && method === "GET") {
     const id = decodeURIComponent(mDetail[1]);
@@ -740,7 +908,7 @@ export async function handleReadingsRoute(
     return true;
   }
 
-  const mAction = /^\/admin\/readings\/([^/]+)\/(edit|zotero|labels|archive|ocr)$/.exec(pathname);
+  const mAction = /^\/admin\/readings\/([^/]+)\/(edit|zotero|labels|archive|ocr|vision-ocr|clear-transcription)$/.exec(pathname);
   if (mAction && method === "POST") {
     if (!sameOrigin(req)) {
       sendJson(res, 403, { error: "Cross-site or non-same-origin POST rejected." });
@@ -890,10 +1058,30 @@ export async function handleReadingsRoute(
         return true;
       }
 
+      if (action === "vision-ocr") {
+        const model = form.get("model")?.trim() || undefined;
+        const job = startVisionOcr(stores, uuid, actor, { model });
+        redirect(
+          res,
+          `/admin/readings/${encodeURIComponent(job.uuid)}?notice=${encodeURIComponent(`Started Gemini Vision OCR (${job.model ?? "gemini"}) in the background. Refresh this page to check progress.`)}`,
+        );
+        return true;
+      }
+
+      if (action === "clear-transcription") {
+        const cleared = await clearVisionTranscription(stores, uuid, actor);
+        const msg = cleared.cleared > 0
+          ? `Cleared ${cleared.cleared} transcribed page(s) and reverted to native PDF text.${cleared.public_error ? ` Public catalogue refresh failed: ${cleared.public_error}` : ""}`
+          : "No active transcription to clear.";
+        redirect(res, `/admin/readings/${encodeURIComponent(cleared.uuid)}?${cleared.public_error ? "error" : "notice"}=${encodeURIComponent(msg)}`);
+        return true;
+      }
+
       if (action === "archive") {
         const resolved = resolveReading(stores, uuid);
-        if (isOcrRunning(resolved.reading.uuid)) {
-          throw new ToolError("Cannot archive while OCR is currently running for this reading; wait for it to finish first.", "ocr_in_flight");
+        const busyOp = activeReadingOp(resolved.reading.uuid);
+        if (busyOp) {
+          throw new ToolError(`Cannot archive while ${busyOp} is currently in progress for this reading; wait for it to finish first.`, "op_in_flight");
         }
         const ts = now();
         stores.data.transaction(() => {

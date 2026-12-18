@@ -15,10 +15,12 @@ import {
 import os from "node:os";
 import { basename, dirname, extname, join, relative, resolve } from "node:path";
 import type { Readable } from "node:stream";
-import { getMeta, now, setMeta, type ReadingFormat } from "./db.js";
-import { detectFormat, ingestFile, ingestFileFromPath, sha256 } from "./files.js";
+import { getMeta, now, recordChange, setMeta, type ReadingFormat } from "./db.js";
+import { detectFormat, ingestFile, ingestFileFromPath, sha256, storeFileFromPath } from "./files.js";
 import { indexReadings } from "./indexer.js";
-import { type Stores, ToolError } from "./readings.js";
+import { acquireReadingOp } from "./ocr.js";
+import { publishSnapshot } from "./public/snapshot.js";
+import { type Stores, ToolError, resolveReading } from "./readings.js";
 
 /**
  * Upload drop folder (`READINGS_UPLOAD_DIR`, e.g. /mnt/upload-reading) & browser drag-and-drop uploads.
@@ -449,6 +451,175 @@ export async function saveUploadStream(
     const head = new Uint8Array(Buffer.concat(headChunks, headBytes));
     return await finalizeUploadedFile(s, filename, part, hash.digest("hex"), total, head, actor);
   } finally {
+    rmSync(part, { force: true });
+  }
+}
+
+export interface ReplaceFileResult {
+  uuid: string;
+  format: ReadingFormat;
+  old_sha256: string;
+  sha256: string;
+  bytes: number;
+  changed: boolean;
+  anchors_reanchored: number;
+  anchors_orphaned: number;
+  public_error?: string;
+}
+
+/**
+ * Replaces an existing active reading's stored file in place (keeping the same UUID, metadata,
+ * Zotero links, citekey, and permalink), immediately re-indexes it (re-anchoring any quotes),
+ * and refreshes the public snapshot. Original bytes remain untouched in content-addressed storage.
+ */
+export async function replaceReadingFileStream(
+  s: Stores,
+  ref: string,
+  rawName: string,
+  stream: Readable,
+  actor?: string | null,
+): Promise<ReplaceFileResult> {
+  const resolved = resolveReading(s, ref);
+  const r = resolved.reading;
+  if (r.status !== "active") {
+    stream.destroy();
+    throw new ToolError("Only active readings can have their file replaced.", "not_active");
+  }
+  let releaseOp: () => void;
+  try {
+    releaseOp = acquireReadingOp(r.uuid, "file replacement", "replace_in_flight");
+  } catch (err) {
+    stream.destroy();
+    throw err;
+  }
+
+  const filename = safeUploadFilename(rawName);
+  const part = join(stagingDir(s), `.replace-${randomBytes(6).toString("hex")}.part`);
+  const hash = createHash("sha256");
+  const headChunks: Buffer[] = [];
+  let headBytes = 0;
+  let total = 0;
+
+  try {
+    await new Promise<void>((resolveWrite, rejectWrite) => {
+      const ws = createWriteStream(part, { flags: "wx" });
+      let failed = false;
+      const fail = (err: Error) => {
+        if (failed) return;
+        failed = true;
+        stream.destroy();
+        ws.destroy();
+        rejectWrite(err);
+      };
+      ws.on("error", fail);
+      ws.on("finish", () => { if (!failed) resolveWrite(); });
+      stream.on("error", fail);
+      stream.on("data", (rawChunk: Buffer | Uint8Array) => {
+        if (failed) return;
+        const chunk = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk);
+        total += chunk.length;
+        if (total > MAX_UPLOAD_BYTES) {
+          fail(new ToolError(`File exceeds ${MAX_UPLOAD_BYTES / 1024 / 1024} MB limit.`, "too_large"));
+          return;
+        }
+        if (headBytes < 512) {
+          const take = chunk.subarray(0, 512 - headBytes);
+          headChunks.push(take);
+          headBytes += take.length;
+        }
+        hash.update(chunk);
+        if (!ws.write(chunk)) {
+          stream.pause();
+          ws.once("drain", () => stream.resume());
+        }
+      });
+      stream.on("end", () => {
+        if (!failed) ws.end();
+      });
+    });
+
+    if (total === 0) throw new ToolError("Uploaded file is empty.", "empty_upload");
+    const head = new Uint8Array(Buffer.concat(headChunks, headBytes));
+    const fmt = detectFormat(filename, head);
+    if (!fmt) {
+      throw new ToolError(`Unsupported file type (${extname(filename) || "unknown"}). Accepted: PDF, HTML, Markdown, EPUB, DOCX.`, "unsupported_format");
+    }
+
+    const newSha = hash.digest("hex");
+    const oldSha = r.sha256;
+    const oldFormat = r.format;
+    const preCheck = s.data.prepare("SELECT status, sha256 FROM readings WHERE uuid = ?").get(r.uuid) as
+      | { status: string; sha256: string }
+      | undefined;
+    if (!preCheck || preCheck.status !== "active") {
+      throw new ToolError("Reading was archived while the replacement file was uploading.", "not_active");
+    }
+    if (preCheck.sha256 !== oldSha) {
+      throw new ToolError("Reading file changed while the replacement file was uploading; retry with the current reading.", "concurrent_change");
+    }
+
+    const stored = storeFileFromPath(s.config.filesDir, part, newSha, total, fmt);
+    const changed = newSha !== oldSha || fmt !== oldFormat;
+
+    s.data.transaction(() => {
+      const cur = s.data.prepare("SELECT status, sha256, title FROM readings WHERE uuid = ?").get(r.uuid) as
+        | { status: string; sha256: string; title: string }
+        | undefined;
+      if (!cur || cur.status !== "active") {
+        throw new ToolError("Reading was archived while the replacement file was uploading.", "not_active");
+      }
+      if (cur.sha256 !== oldSha) {
+        throw new ToolError("Reading file changed while the replacement file was uploading; retry with the current reading.", "concurrent_change");
+      }
+      const ts = now();
+      s.data
+        .prepare("UPDATE readings SET format = ?, sha256 = ?, file_path = ?, original_filename = ?, bytes = ?, updated_at = ? WHERE uuid = ?")
+        .run(fmt, newSha, stored.filePath, filename, total, ts, r.uuid);
+      if (fmt !== "pdf") {
+        s.data.prepare("DELETE FROM label_pins WHERE reading_uuid = ?").run(r.uuid);
+      }
+      recordChange(s.data, {
+        kind: "reading_replaced",
+        source: "admin",
+        reading_uuid: r.uuid,
+        title: cur.title,
+        detail: `old_sha=${oldSha.slice(0, 12)}, new_sha=${newSha.slice(0, 12)}, format=${oldFormat}->${fmt}, file=${filename}`,
+        actor: actor ?? null,
+      });
+    })();
+
+    const idx = await indexReadings(s.data, s.index, {
+      filesDir: s.config.filesDir,
+      pandocPath: s.config.pandocPath,
+      force: true,
+      uuids: [r.uuid],
+    });
+    if (idx.errors.length > 0) {
+      throw new ToolError(`Replaced file, but indexing failed: ${idx.errors[0].message}`, "index_failed");
+    }
+
+    let publicError: string | undefined;
+    if (s.config.public) {
+      try {
+        await publishSnapshot(s, s.config.public);
+      } catch (err) {
+        publicError = err instanceof Error ? err.message : String(err);
+      }
+    }
+
+    return {
+      uuid: r.uuid,
+      format: fmt,
+      old_sha256: oldSha,
+      sha256: newSha,
+      bytes: total,
+      changed,
+      anchors_reanchored: idx.anchors.reanchored,
+      anchors_orphaned: idx.anchors.orphaned,
+      ...(publicError ? { public_error: publicError } : {}),
+    };
+  } finally {
+    releaseOp();
     rmSync(part, { force: true });
   }
 }

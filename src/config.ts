@@ -22,6 +22,9 @@ import { dirname, join } from "node:path";
  *   READINGS_PANDOC_PATH         Pandoc >= 3.1 binary for DOCX/EPUB extraction (pandoc)
  *   READINGS_OCR_PATH            ocrmypdf binary for on-demand in-place PDF OCR (ocrmypdf; off)
  *   READINGS_OCR_LANG            Tesseract language(s) passed to ocrmypdf -l (eng)
+ *   READINGS_GEMINI_API_KEY      Google Gemini API key for case-by-case Vision OCR (or GEMINI_API_KEY; off)
+ *   READINGS_GEMINI_MODEL        default Gemini model for Vision OCR (gemini-2.5-flash)
+ *   READINGS_GEMINI_BASE_URL     optional Gemini API base URL override (https://generativelanguage.googleapis.com/v1beta)
  *   READINGS_HOST, READINGS_PORT where serve listens (0.0.0.0:8000)
  *   READINGS_REFRESH_SECONDS     how often serve syncs and indexes (600; 0 for only at start)
  *   READINGS_PUBLIC              public catalogue level: none (default) | catalogue
@@ -54,6 +57,12 @@ export interface PublicConfig {
   excludeTags: string[];
 }
 
+export interface GeminiConfig {
+  apiKey: string;
+  model: string;
+  baseUrl: string;
+}
+
 export interface Config {
   dbPath: string;
   dataDbPath: string;
@@ -70,6 +79,7 @@ export interface Config {
   pandocPath: string;
   ocrPath: string | null;
   ocrLang: string;
+  gemini: GeminiConfig | null;
   host: string;
   port: number;
   refreshSeconds: number;
@@ -136,6 +146,15 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
       return raw.toLowerCase() === "off" ? null : raw;
     })(),
     ocrLang: value(env, "READINGS_OCR_LANG") ?? "eng",
+    gemini: (() => {
+      const apiKey = value(env, "READINGS_GEMINI_API_KEY") ?? value(env, "GEMINI_API_KEY");
+      if (!apiKey || apiKey.toLowerCase() === "off") return null;
+      return {
+        apiKey,
+        model: value(env, "READINGS_GEMINI_MODEL") ?? "gemini-2.5-flash",
+        baseUrl: (value(env, "READINGS_GEMINI_BASE_URL") ?? "https://generativelanguage.googleapis.com/v1beta").replace(/\/+$/, ""),
+      };
+    })(),
     host: value(env, "READINGS_HOST") ?? "0.0.0.0",
     port: Number(value(env, "READINGS_PORT") ?? 8000),
     refreshSeconds: Number(value(env, "READINGS_REFRESH_SECONDS") ?? 600),

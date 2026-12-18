@@ -318,6 +318,20 @@ CREATE TABLE IF NOT EXISTS label_pins (
   pinned_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS page_transcriptions (
+  reading_uuid TEXT NOT NULL COLLATE NOCASE,
+  sha256 TEXT NOT NULL,
+  page_index INTEGER NOT NULL,
+  text TEXT NOT NULL,
+  margins TEXT,
+  engine TEXT NOT NULL,
+  model TEXT,
+  created_by TEXT,
+  created_at TEXT NOT NULL,
+  PRIMARY KEY (reading_uuid, sha256, page_index)
+);
+CREATE INDEX IF NOT EXISTS page_transcriptions_reading ON page_transcriptions (reading_uuid, sha256);
+
 CREATE TABLE IF NOT EXISTS intake (
   ident TEXT PRIMARY KEY,
   kind TEXT NOT NULL CHECK (kind IN ('upload', 'url', 'paperless', 'zotero_filing')),
