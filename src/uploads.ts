@@ -467,6 +467,8 @@ export interface ReplaceFileResult {
   public_error?: string;
 }
 
+const replacingUuids = new Set<string>();
+
 /**
  * Replaces an existing active reading's stored file in place (keeping the same UUID, metadata,
  * Zotero links, citekey, and permalink), immediately re-indexes it (re-anchoring any quotes),
@@ -481,6 +483,7 @@ export async function replaceReadingFileStream(
 ): Promise<ReplaceFileResult> {
   const resolved = resolveReading(s, ref);
   const r = resolved.reading;
+  const uuidKey = r.uuid.toLowerCase();
   if (r.status !== "active") {
     stream.destroy();
     throw new ToolError("Only active readings can have their file replaced.", "not_active");
@@ -489,6 +492,11 @@ export async function replaceReadingFileStream(
     stream.destroy();
     throw new ToolError("Cannot replace file while OCR is currently running for this reading; wait for it to finish first.", "ocr_in_flight");
   }
+  if (replacingUuids.has(uuidKey)) {
+    stream.destroy();
+    throw new ToolError("A file replacement is already in progress for this reading; wait for it to finish first.", "replace_in_flight");
+  }
+  replacingUuids.add(uuidKey);
 
   const filename = safeUploadFilename(rawName);
   const part = join(stagingDir(s), `.replace-${randomBytes(6).toString("hex")}.part`);
@@ -547,15 +555,30 @@ export async function replaceReadingFileStream(
       throw new ToolError("Cannot replace file while OCR is currently running for this reading.", "ocr_in_flight");
     }
 
-    const stored = storeFileFromPath(s.config.filesDir, part, newSha, total, fmt);
     const oldSha = r.sha256;
     const oldFormat = r.format;
+    const preCheck = s.data.prepare("SELECT status, sha256 FROM readings WHERE uuid = ?").get(r.uuid) as
+      | { status: string; sha256: string }
+      | undefined;
+    if (!preCheck || preCheck.status !== "active") {
+      throw new ToolError("Reading was archived while the replacement file was uploading.", "not_active");
+    }
+    if (preCheck.sha256 !== oldSha) {
+      throw new ToolError("Reading file changed while the replacement file was uploading; retry with the current reading.", "concurrent_change");
+    }
+
+    const stored = storeFileFromPath(s.config.filesDir, part, newSha, total, fmt);
     const changed = newSha !== oldSha || fmt !== oldFormat;
 
     s.data.transaction(() => {
-      const cur = s.data.prepare("SELECT status, title FROM readings WHERE uuid = ?").get(r.uuid) as { status: string; title: string } | undefined;
+      const cur = s.data.prepare("SELECT status, sha256, title FROM readings WHERE uuid = ?").get(r.uuid) as
+        | { status: string; sha256: string; title: string }
+        | undefined;
       if (!cur || cur.status !== "active") {
         throw new ToolError("Reading was archived while the replacement file was uploading.", "not_active");
+      }
+      if (cur.sha256 !== oldSha) {
+        throw new ToolError("Reading file changed while the replacement file was uploading; retry with the current reading.", "concurrent_change");
       }
       const ts = now();
       s.data
@@ -605,6 +628,7 @@ export async function replaceReadingFileStream(
       ...(publicError ? { public_error: publicError } : {}),
     };
   } finally {
+    replacingUuids.delete(uuidKey);
     rmSync(part, { force: true });
   }
 }

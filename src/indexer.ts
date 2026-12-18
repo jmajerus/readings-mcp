@@ -404,7 +404,7 @@ export async function indexReadings(
         labels = decision.labels;
 
         const textCharsPdf = extracted.pages.reduce((acc, p) => acc + p.text.trim().length, 0);
-        if (textCharsPdf > 0) {
+        if (textCharsPdf > 0 || transcriptionMeta) {
           const q = textQuality(sources);
           const hasLocalOcr = Boolean(
             data

@@ -1,13 +1,15 @@
 import { existsSync } from "node:fs";
 import type { AddressInfo } from "node:net";
+import { PassThrough } from "node:stream";
 import { afterAll, beforeEach, describe, expect, it } from "vitest";
 import { absoluteFilePath, ingestFile } from "../src/files.js";
 import { indexReadings } from "../src/indexer.js";
-import { resetOcrStateForTests, waitForOcrJob } from "../src/ocr.js";
+import { queueOcrJob, resetOcrStateForTests, waitForOcrJob } from "../src/ocr.js";
 import { stopPdfWorkers } from "../src/pdf.js";
 import { analyzeTextHealth, parseQualityReport } from "../src/quality.js";
 import { resolveReading } from "../src/readings.js";
 import { createHttpServer } from "../src/server.js";
+import { replaceReadingFileStream } from "../src/uploads.js";
 import { makePdf, makeTestEnv } from "./fixtures.js";
 
 afterAll(async () => {
@@ -289,6 +291,87 @@ describe("Text/OCR quality indicator, file download/replace, and Gemini Vision O
         .get(ing.uuid) as string;
       expect(revertedText).toContain("Anaiytic patients with infant necds");
       expect(parseQualityReport(resolveReading(env.stores, ing.uuid).file?.quality)?.transcription).toBeNull();
+    } finally {
+      await waitForOcrJob(ing.uuid);
+      await new Promise<void>((r) => srv.close(() => r()));
+      env.cleanup();
+    }
+  });
+
+  it("keeps transcription metadata/Revert UI on empty Gemini output, rejects mid-OCR multipart replace without hanging, and guards sha256 races", async () => {
+    const env = makeTestEnv();
+    env.stores.config.gemini = {
+      apiKey: "test-gemini-key",
+      model: "gemini-2.5-flash",
+      baseUrl: "https://generativelanguage.googleapis.com/v1beta",
+    };
+
+    const blankPdf = makePdf([[""]]);
+    const ing = ingestFile(env.stores.data, env.stores.config.filesDir, {
+      bytes: blankPdf,
+      filename: "blank.pdf",
+      sourceKind: "upload",
+      title: "Decorative Blank Scan",
+    });
+    await indexReadings(env.stores.data, env.stores.index, { filesDir: env.stores.config.filesDir });
+
+    // 1. Gemini returns empty text on every page -> transcription metadata and Revert button still render
+    env.stores.fetchFn = (async () =>
+      Response.json({
+        candidates: [{ finishReason: "STOP", content: { parts: [{ text: JSON.stringify({ text: "", margins: [] }) }] } }],
+      })) as typeof fetch;
+
+    const srv = createHttpServer(env.stores);
+    await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+    const baseUrl = `http://127.0.0.1:${(srv.address() as AddressInfo).port}`;
+
+    try {
+      const startRes = await fetch(`${baseUrl}/admin/readings/${ing.uuid}/vision-ocr`, {
+        method: "POST",
+        redirect: "manual",
+        headers: { origin: baseUrl, "content-type": "application/x-www-form-urlencoded" },
+        body: "",
+      });
+      expect(startRes.status).toBe(303);
+      const job = await waitForOcrJob(ing.uuid);
+      expect(job?.status).toBe("done");
+
+      const qEmpty = parseQualityReport(resolveReading(env.stores, ing.uuid).file?.quality);
+      expect(qEmpty?.transcription?.engine).toBe("gemini");
+      const detailHtml = await (await fetch(`${baseUrl}/admin/readings/${ing.uuid}`)).text();
+      expect(detailHtml).toContain("Active canonical transcription:");
+      expect(detailHtml).toContain("Revert to PDF text");
+
+      // 2. Large (>16 KB PassThrough HWM) multipart POST /replace while OCR is in flight returns 303 error immediately without hanging
+      let releaseOcr!: () => void;
+      const ocrGate = new Promise<void>((r) => { releaseOcr = r; });
+      queueOcrJob(ing.uuid, { engine: "gemini", model: "gemini-2.5-flash", actor: "owner" }, async (j) => {
+        await ocrGate;
+        j.status = "done";
+        return j;
+      });
+
+      const bigBody = Buffer.concat([Buffer.from(blankPdf), Buffer.alloc(64 * 1024, 0x20)]);
+      const { boundary, body } = buildMultipart("file", "replacement.pdf", "application/pdf", bigBody);
+      const blockedRes = await fetch(`${baseUrl}/admin/readings/${ing.uuid}/replace`, {
+        method: "POST",
+        redirect: "manual",
+        headers: { origin: baseUrl, "content-type": `multipart/form-data; boundary=${boundary}` },
+        body: new Uint8Array(body),
+      });
+      expect(blockedRes.status).toBe(303);
+      expect(decodeURIComponent(blockedRes.headers.get("location") ?? "")).toContain("OCR is currently running");
+
+      releaseOcr();
+      await waitForOcrJob(ing.uuid);
+
+      // 3. Replace rejects cleanly if readings.sha256 changed concurrently while streaming
+      const stream = new PassThrough();
+      const repPromise = replaceReadingFileStream(env.stores, ing.uuid, "late.pdf", stream, "owner");
+      // Simulate another update changing sha256 before the stream finishes
+      env.stores.data.prepare("UPDATE readings SET sha256 = ? WHERE uuid = ?").run("f".repeat(64), ing.uuid);
+      stream.end(Buffer.from(makePdf([["Replacement text."]])));
+      await expect(repPromise).rejects.toThrow(/changed while the replacement file was uploading/i);
     } finally {
       await waitForOcrJob(ing.uuid);
       await new Promise<void>((r) => srv.close(() => r()));

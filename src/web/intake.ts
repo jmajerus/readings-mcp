@@ -73,9 +73,44 @@ export async function streamMultipartFile<T>(
 
   const fileStream = new PassThrough();
   let savePromise: Promise<T> | null = null;
+  let callbackError: Error | null = null;
+
+  const writeChunk = async (buf: Buffer): Promise<void> => {
+    if (callbackError) throw callbackError;
+    if (fileStream.destroyed) throw new Error("Upload stream closed early.");
+    if (!fileStream.write(buf)) {
+      await new Promise<void>((resolveWrite, rejectWrite) => {
+        if (callbackError) {
+          rejectWrite(callbackError);
+          return;
+        }
+        if (fileStream.destroyed) {
+          rejectWrite(new Error("Upload stream closed early."));
+          return;
+        }
+        const cleanup = () => {
+          fileStream.off("drain", onDrain);
+          fileStream.off("close", onAbort);
+          fileStream.off("error", onAbort);
+        };
+        const onDrain = () => {
+          cleanup();
+          resolveWrite();
+        };
+        const onAbort = (err?: unknown) => {
+          cleanup();
+          rejectWrite(callbackError ?? (err instanceof Error ? err : new Error("Upload stream closed early.")));
+        };
+        fileStream.once("drain", onDrain);
+        fileStream.once("close", onAbort);
+        fileStream.once("error", onAbort);
+      });
+    }
+  };
 
   try {
     for await (const rawChunk of req) {
+      if (callbackError) throw callbackError;
       const chunk = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk);
       if (finishedFile) continue;
 
@@ -94,7 +129,10 @@ export async function streamMultipartFile<T>(
         const filename = fnMatch?.[1] || "upload.bin";
         headerParsed = true;
         savePromise = onFile(filename, fileStream);
-        savePromise.catch(() => {});
+        savePromise.catch((err) => {
+          callbackError = err instanceof Error ? err : new Error(String(err));
+          if (!fileStream.destroyed) fileStream.destroy(callbackError);
+        });
 
         const bodyPiece = headerBuf.subarray(hEnd + 4);
         headerBuf = Buffer.alloc(0);
@@ -107,9 +145,7 @@ export async function streamMultipartFile<T>(
         const endPos = tail.indexOf(closeDelim);
         if (endPos >= 0) {
           if (endPos > 0) {
-            if (!fileStream.write(tail.subarray(0, endPos))) {
-              await new Promise<void>((r) => fileStream.once("drain", r));
-            }
+            await writeChunk(tail.subarray(0, endPos));
           }
           tail = Buffer.alloc(0);
           finishedFile = true;
@@ -119,25 +155,26 @@ export async function streamMultipartFile<T>(
           if (safeLen > 0) {
             const flush = tail.subarray(0, safeLen);
             tail = tail.subarray(safeLen);
-            if (!fileStream.write(flush)) {
-              await new Promise<void>((r) => fileStream.once("drain", r));
-            }
+            await writeChunk(flush);
           }
         }
       }
     }
 
+    if (callbackError) throw callbackError;
     if (!headerParsed || !savePromise) {
       throw new ToolError("Malformed multipart upload (missing file part).", "bad_upload");
     }
     if (!finishedFile) {
-      if (tail.length) fileStream.write(tail);
+      if (tail.length) await writeChunk(tail);
       fileStream.end();
     }
     return await savePromise;
   } catch (err) {
-    fileStream.destroy(err instanceof Error ? err : new Error(String(err)));
-    throw err;
+    if (!fileStream.destroyed) {
+      fileStream.destroy(err instanceof Error ? err : new Error(String(err)));
+    }
+    throw callbackError ?? err;
   }
 }
 
