@@ -3,7 +3,7 @@ import { afterAll, describe, expect, it } from "vitest";
 import { anchorChanges, storeAnchor, verifyPassage } from "../src/anchors.js";
 import { keysTaken } from "../src/citekeys.js";
 import { now } from "../src/db.js";
-import { formatAuthorsForInput, parseAuthorName } from "../src/extract/types.js";
+import { formatAuthorsForInput, parseAuthorName, splitAuthorsInput } from "../src/extract/types.js";
 import { ingestFile } from "../src/files.js";
 import { fileReading, filingIdent, intakeWorklist } from "../src/filing.js";
 import { indexReadings } from "../src/indexer.js";
@@ -470,6 +470,13 @@ Granite anchorages resist horizontal pull for centuries.
     expect(formatAuthorsForInput([{ literal: "Native American Rights Fund" }])).toBe("Native American Rights Fund");
     expect(formatAuthorsForInput([{ literal: "Amnesty International" }])).toBe("{Amnesty International}");
     expect(formatAuthorsForInput([{ literal: "World Bank, Development Research Group" }])).toBe("{World Bank, Development Research Group}");
+    expect(formatAuthorsForInput([{ literal: "Department of Health; Social Division" }, { family: "Doe", given: "Jane" }])).toBe(
+      "{Department of Health; Social Division}; Jane Doe",
+    );
+    expect(splitAuthorsInput("{Department of Health; Social Division}; Jane Doe")).toEqual([
+      "{Department of Health; Social Division}",
+      "Jane Doe",
+    ]);
 
     const env = makeTestEnv();
     const ing = ingestFile(env.stores.data, env.stores.config.filesDir, {
@@ -521,6 +528,26 @@ Granite anchorages resist horizontal pull for centuries.
       const detailHtml = await (await fetch(`${baseUrl}/admin/readings/${ing.uuid}`)).text();
       expect(detailHtml).toContain('value="{Amnesty International}"');
       expect(detailHtml).toContain("Amnesty International · 2016");
+
+      // Semicolon inside {...} literal author survives admin form save and re-display intact
+      const save3 = await fetch(`${baseUrl}/admin/readings/${ing.uuid}/edit`, {
+        method: "POST",
+        redirect: "manual",
+        headers,
+        body: new URLSearchParams({
+          title: "Peacemaking Protocols of the Haudenosaunee people",
+          authors: "{Department of Health; Social Division}; Jane Doe",
+          date: "2016",
+          year: "2016",
+        }).toString(),
+      });
+      expect(save3.status).toBe(303);
+      expect(resolveReading(env.stores, ing.uuid).effective.authors).toEqual([
+        { literal: "Department of Health; Social Division" },
+        { family: "Doe", given: "Jane" },
+      ]);
+      const detailSemiHtml = await (await fetch(`${baseUrl}/admin/readings/${ing.uuid}`)).text();
+      expect(detailSemiHtml).toContain('value="{Department of Health; Social Division}; Jane Doe"');
     } finally {
       await new Promise<void>((r) => srv.close(() => r()));
       env.cleanup();
@@ -541,6 +568,11 @@ Granite anchorages resist horizontal pull for centuries.
       sourceKind: "upload",
       title: "Scanned Book Chapter",
     });
+    const emptyMd = ingestFile(env.stores.data, env.stores.config.filesDir, {
+      bytes: Buffer.from("---\ntitle: Empty Markdown Stub\n---\n\n", "utf8"),
+      filename: "empty.md",
+      sourceKind: "cli",
+    });
     const textReading = ingestFile(env.stores.data, env.stores.config.filesDir, {
       bytes: Buffer.from("---\ntitle: Searchable Essay\n---\n\nReadable prose.\n", "utf8"),
       filename: "searchable.md",
@@ -550,6 +582,8 @@ Granite anchorages resist horizontal pull for centuries.
 
     const scannedFile = env.stores.index.prepare("SELECT status FROM files WHERE reading_uuid = ?").pluck().get(scanned.uuid);
     expect(scannedFile).toBe("no_text");
+    const emptyMdFile = env.stores.index.prepare("SELECT status FROM files WHERE reading_uuid = ?").pluck().get(emptyMd.uuid);
+    expect(emptyMdFile).toBe("no_text");
 
     const wl = intakeWorklist(env.stores);
     expect(wl.readings.find((r) => r.uuid === scanned.uuid)?.index_status).toBe("no_text");
@@ -561,11 +595,12 @@ Granite anchorages resist horizontal pull for centuries.
 
     try {
       const overviewHtml = await (await fetch(`${baseUrl}/admin`)).text();
-      expect(overviewHtml).toContain("No text (needs OCR)");
+      expect(overviewHtml).toContain("<span>No text</span>");
       expect(overviewHtml).toContain("/admin/readings?index_status=no_text");
 
       const filteredHtml = await (await fetch(`${baseUrl}/admin/readings?index_status=no_text`)).text();
       expect(filteredHtml).toContain("Scanned Book Chapter");
+      expect(filteredHtml).toContain("Empty Markdown Stub");
       expect(filteredHtml).not.toContain("Searchable Essay");
       expect(filteredHtml).toContain("no text");
 
@@ -573,6 +608,13 @@ Granite anchorages resist horizontal pull for centuries.
       expect(detailHtml).toContain("No embedded text layer");
       expect(detailHtml).toContain("Paperless-ngx");
       expect(detailHtml).toContain("<code>reading</code>");
+
+      // Non-PDF no_text reading shows format-specific message, not scanned-PDF / OCR wording
+      const emptyMdHtml = await (await fetch(`${baseUrl}/admin/readings/${emptyMd.uuid}`)).text();
+      expect(emptyMdHtml).toContain("No extractable text found.");
+      expect(emptyMdHtml).toContain("<code>MD</code>");
+      expect(emptyMdHtml).not.toContain("scanned images only");
+      expect(emptyMdHtml).not.toContain("Paperless-ngx");
 
       const intakeHtml = await (await fetch(`${baseUrl}/admin/intake`)).text();
       expect(intakeHtml).toContain("Scanned Book Chapter");

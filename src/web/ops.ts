@@ -96,7 +96,7 @@ function renderOverview(stores: Stores, url: URL, actor: string): string {
         <div class="big">${num(st.readings)}</div>
         <div class="rows">
           <div><span>Searchable</span><strong>${num(indexed)}</strong></div>
-          ${noText > 0 ? `<div><span>No text (needs OCR)</span><strong><a href="/admin/readings?index_status=no_text">${num(noText)}</a></strong></div>` : ""}
+          ${noText > 0 ? `<div><span>No text</span><strong><a href="/admin/readings?index_status=no_text">${num(noText)}</a></strong></div>` : ""}
           <div><span>Excerpts</span><strong>${num(excerpts)}</strong></div>
         </div>
       </div>

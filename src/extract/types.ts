@@ -113,15 +113,49 @@ export function parseAuthorName(raw: string): StoredAuthor | null {
 }
 
 /**
+ * Splits a `;` / newline-delimited admin authors string without splitting inside `{...}` or `"..."`
+ * literal author wrappers (so institutional names containing semicolons round-trip safely).
+ */
+export function splitAuthorsInput(raw: string): string[] {
+  const parts: string[] = [];
+  let buf = "";
+  let braceDepth = 0;
+  let inQuotes = false;
+  for (const ch of raw) {
+    if (!inQuotes && ch === "{") {
+      braceDepth += 1;
+      buf += ch;
+    } else if (!inQuotes && ch === "}" && braceDepth > 0) {
+      braceDepth -= 1;
+      buf += ch;
+    } else if (braceDepth === 0 && ch === '"') {
+      inQuotes = !inQuotes;
+      buf += ch;
+    } else if (braceDepth === 0 && !inQuotes && (ch === ";" || ch === "\n" || ch === "\r")) {
+      const t = buf.trim();
+      if (t) parts.push(t);
+      buf = "";
+    } else {
+      buf += ch;
+    }
+  }
+  const tail = buf.trim();
+  if (tail) parts.push(tail);
+  return parts;
+}
+
+/**
  * Formats stored authors for the admin metadata `<input name="authors">` field so institutional
- * (`literal`) names that wouldn't auto-detect via `GROUP_WORDS` round-trip safely in `{...}` form.
+ * (`literal`) names that wouldn't auto-detect via `GROUP_WORDS` (or contain `;` / newlines)
+ * round-trip safely in `{...}` (or `"..."` when containing braces) form.
  */
 export function formatAuthorsForInput(authors: StoredAuthor[]): string {
   return authors
     .map((a) => {
       if (a.literal) {
-        const reparsed = parseAuthorName(a.literal);
-        if (reparsed?.literal === a.literal) return a.literal;
+        const needsWrap = /[;\n\r{}]/.test(a.literal) || parseAuthorName(a.literal)?.literal !== a.literal;
+        if (!needsWrap) return a.literal;
+        if (/[{}]/.test(a.literal) && !a.literal.includes('"')) return `"${a.literal}"`;
         return `{${a.literal}}`;
       }
       return [a.given, a.family].filter(Boolean).join(" ") || a.family || "";

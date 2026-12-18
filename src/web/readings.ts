@@ -13,7 +13,7 @@ import {
   now,
   recordChange,
 } from "../db.js";
-import { extractYear, formatAuthorsForInput, parseAuthorName } from "../extract/types.js";
+import { extractYear, formatAuthorsForInput, parseAuthorName, splitAuthorsInput } from "../extract/types.js";
 import { filingIdent } from "../filing.js";
 import { isExcludedByZoteroTag } from "../public/snapshot.js";
 import {
@@ -312,15 +312,20 @@ function renderReadingDetail(stores: Stores, uuid: string, url: URL, actor: stri
 
   const noTextNotice =
     file?.status === "no_text"
-      ? `<div class="banner warn">
-          <strong>No embedded text layer (scanned images only).</strong>
-          This PDF cannot be searched, quoted, opened in the Reader, or included in <code>holdings-mcp</code>'s indexed feed until it has OCR text.
-          ${
-            stores.config.paperless
-              ? `Send it through Paperless-ngx (tagged <code>${esc(stores.config.paperless.tag)}</code>) to produce an OCR PDF/A automatically, or run <code>ocrmypdf</code> locally, upload the OCR copy, and archive this one.`
-              : `Run <code>ocrmypdf</code> locally, upload the OCR copy, and archive this one.`
-          }
-        </div>`
+      ? r.format === "pdf"
+        ? `<div class="banner warn">
+            <strong>No embedded text layer (scanned images only).</strong>
+            This PDF cannot be searched, quoted, opened in the Reader, or included in <code>holdings-mcp</code>'s indexed feed until it has OCR text.
+            ${
+              stores.config.paperless
+                ? `Send it through Paperless-ngx (tagged <code>${esc(stores.config.paperless.tag)}</code>) to produce an OCR PDF/A automatically, or run <code>ocrmypdf</code> locally, upload the OCR copy, and archive this one.`
+                : `Run <code>ocrmypdf</code> locally, upload the OCR copy, and archive this one.`
+            }
+          </div>`
+        : `<div class="banner warn">
+            <strong>No extractable text found.</strong>
+            This <code>${esc(r.format.toUpperCase())}</code> file yielded no body text during extraction, so it cannot be searched, quoted, opened in the Reader, or included in <code>holdings-mcp</code>'s indexed feed. Check the source file, upload a complete copy, and archive this one.
+          </div>`
       : "";
 
   const body = `<p class="sub"><a href="/admin/readings">← Readings</a></p>
@@ -725,10 +730,7 @@ export async function handleReadingsRoute(
         const resolved = resolveReading(stores, uuid);
         const title = form.get("title")?.trim();
         if (!title) throw new ToolError("Title is required.");
-        const rawAuthors = (form.get("authors") ?? "")
-          .split(/[;\n]+/)
-          .map((s) => s.trim())
-          .filter(Boolean);
+        const rawAuthors = splitAuthorsInput(form.get("authors") ?? "");
         const authors = rawAuthors.map(parseAuthorName).filter((a): a is NonNullable<typeof a> => a !== null);
         const date = form.get("date")?.trim() || null;
         const yearStr = form.get("year")?.trim() ?? "";
