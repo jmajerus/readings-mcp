@@ -15,6 +15,7 @@ import {
 } from "../db.js";
 import { extractYear, formatAuthorsForInput, parseAuthorName, splitAuthorsInput } from "../extract/types.js";
 import { filingIdent } from "../filing.js";
+import { getOcrJob, isOcrAvailable, isOcrRunning, startReadingOcr } from "../ocr.js";
 import { isExcludedByZoteroTag } from "../public/snapshot.js";
 import {
   type Stores,
@@ -310,16 +311,41 @@ function renderReadingDetail(stores: Stores, uuid: string, url: URL, actor: stri
       ? `${stores.config.public.url}/readings/${encodeURIComponent(r.uuid)}`
       : null;
 
+  const ocrJob = getOcrJob(r.uuid);
+  const ocrAvailable = r.format === "pdf" && isOcrAvailable(stores.config.ocrPath);
+
+  const ocrBanner =
+    ocrJob?.status === "running"
+      ? `<div class="banner warn">
+          <strong>OCR is running in the background</strong> (started ${esc(ocrJob.started_at.slice(11, 19))} UTC).
+          Refresh this page in a few seconds to check progress.
+          <div style="margin-top:8px"><a class="button" href="/admin/readings/${encodeURIComponent(r.uuid)}">Refresh status</a></div>
+        </div>`
+      : ocrJob?.status === "error"
+        ? `<div class="banner err"><strong>Last OCR run failed:</strong> ${esc(ocrJob.error ?? "Unknown error")}</div>`
+        : ocrJob?.status === "done" && ocrJob.message && !url.searchParams.get("notice")
+          ? `<div class="banner ${file?.status === "indexed" && !ocrJob.public_error ? "ok" : "warn"}">${esc(ocrJob.message)}</div>`
+          : "";
+
   const noTextNotice =
-    file?.status === "no_text"
+    file?.status === "no_text" && ocrJob?.status !== "running"
       ? r.format === "pdf"
         ? `<div class="banner warn">
             <strong>No embedded text layer (scanned images only).</strong>
             This PDF cannot be searched, quoted, opened in the Reader, or included in <code>holdings-mcp</code>'s indexed feed until it has OCR text.
             ${
-              stores.config.paperless
-                ? `Send it through Paperless-ngx (tagged <code>${esc(stores.config.paperless.tag)}</code>) to produce an OCR PDF/A automatically, or run <code>ocrmypdf</code> locally, upload the OCR copy, and archive this one.`
-                : `Run <code>ocrmypdf</code> locally, upload the OCR copy, and archive this one.`
+              ocrAvailable
+                ? `${
+                    stores.config.paperless
+                      ? `Run local OCR in place (keeps this reading's UUID, metadata, and links), or send it through Paperless-ngx (tagged <code>${esc(stores.config.paperless.tag)}</code>).`
+                      : `Run local OCR in place (keeps this reading's UUID, metadata, and links), or upload an OCR copy and archive this one.`
+                  }
+                  <form method="post" action="/admin/readings/${encodeURIComponent(r.uuid)}/ocr" style="margin-top:8px">
+                    <button type="submit" class="primary">Run OCR now</button>
+                  </form>`
+                : stores.config.paperless
+                  ? `Send it through Paperless-ngx (tagged <code>${esc(stores.config.paperless.tag)}</code>) to produce an OCR PDF/A automatically, or run <code>ocrmypdf</code> locally, upload the OCR copy, and archive this one.`
+                  : `Run <code>ocrmypdf</code> locally, upload the OCR copy, and archive this one.`
             }
           </div>`
         : `<div class="banner warn">
@@ -334,6 +360,7 @@ function renderReadingDetail(stores: Stores, uuid: string, url: URL, actor: stri
       ${esc(formatAuthorsDisplay(eff.authors) || "No authors")}${eff.year ? ` · ${eff.year}` : ""}${eff.venue ? ` · ${esc(eff.venue)}` : ""}
       · <code>${esc(eff.key)}</code>
     </p>
+    ${ocrBanner}
     ${noTextNotice}
     <div class="actions">
       ${readable ? `<a class="button primary" href="/admin/readings/${encodeURIComponent(r.uuid)}/read">Open in Reader</a>` : ""}
@@ -713,7 +740,7 @@ export async function handleReadingsRoute(
     return true;
   }
 
-  const mAction = /^\/admin\/readings\/([^/]+)\/(edit|zotero|labels|archive)$/.exec(pathname);
+  const mAction = /^\/admin\/readings\/([^/]+)\/(edit|zotero|labels|archive|ocr)$/.exec(pathname);
   if (mAction && method === "POST") {
     if (!sameOrigin(req)) {
       sendJson(res, 403, { error: "Cross-site or non-same-origin POST rejected." });
@@ -854,8 +881,20 @@ export async function handleReadingsRoute(
         return true;
       }
 
+      if (action === "ocr") {
+        const job = startReadingOcr(stores, uuid, actor);
+        redirect(
+          res,
+          `/admin/readings/${encodeURIComponent(job.uuid)}?notice=${encodeURIComponent("Started OCR in the background. Refresh this page in a few seconds.")}`,
+        );
+        return true;
+      }
+
       if (action === "archive") {
         const resolved = resolveReading(stores, uuid);
+        if (isOcrRunning(resolved.reading.uuid)) {
+          throw new ToolError("Cannot archive while OCR is currently running for this reading; wait for it to finish first.", "ocr_in_flight");
+        }
         const ts = now();
         stores.data.transaction(() => {
           const fRow = stores.data
