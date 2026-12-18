@@ -39,9 +39,35 @@ const MAX_TRACKED_JOBS = 100;
 const VALID_LANG = /^[a-z0-9][a-z0-9_+.-]*$/i;
 
 const availabilityCache = new Map<string, boolean>();
+const activeOps = new Map<string, string>();
 const jobs = new Map<string, OcrJobState>();
 const jobPromises = new Map<string, Promise<OcrJobState>>();
 let ocrQueue: Promise<void> = Promise.resolve();
+
+/** Returns the label of an in-flight exclusive operation (OCR, replacement, clear) for this reading, if any. */
+export function activeReadingOp(uuid: string): string | null {
+  return activeOps.get(uuid.toLowerCase()) ?? (jobs.get(uuid.toLowerCase())?.status === "running" ? "OCR" : null);
+}
+
+/**
+ * Synchronously acquires an exclusive per-reading operation lock covering OCR, Vision OCR,
+ * file replacement, and transcription clearing so none of those paths (nor archiving) can
+ * mutate `data.db` or `index.db` concurrently for the same reading.
+ */
+export function acquireReadingOp(uuid: string, label: string, busyCode = "op_in_flight"): () => void {
+  const key = uuid.toLowerCase();
+  const existing = activeReadingOp(key);
+  if (existing) {
+    throw new ToolError(`Cannot start ${label} while ${existing} is currently in progress for this reading; wait for it to finish first.`, busyCode);
+  }
+  activeOps.set(key, label);
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    if (activeOps.get(key) === label) activeOps.delete(key);
+  };
+}
 
 /** Probes whether the configured `ocrmypdf` binary is executable (cached per path). */
 export function isOcrAvailable(ocrPath: string | null | undefined): boolean {
@@ -61,6 +87,7 @@ export function isOcrAvailable(ocrPath: string | null | undefined): boolean {
 
 export function resetOcrStateForTests(): void {
   availabilityCache.clear();
+  activeOps.clear();
   jobs.clear();
   jobPromises.clear();
   ocrQueue = Promise.resolve();
@@ -280,9 +307,7 @@ export function queueOcrJob(
   runner: (job: OcrJobState) => Promise<OcrJobState>,
 ): OcrJobState {
   const key = uuid.toLowerCase();
-  if (jobs.get(key)?.status === "running") {
-    throw new ToolError("OCR is already running for this reading.", "ocr_in_flight");
-  }
+  const release = acquireReadingOp(key, "OCR", "ocr_in_flight");
 
   const job: OcrJobState = {
     uuid,
@@ -299,6 +324,7 @@ export function queueOcrJob(
     try {
       return await runner(job);
     } finally {
+      release();
       pruneOldJobs();
     }
   });

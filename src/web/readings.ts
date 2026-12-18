@@ -18,7 +18,7 @@ import {
 import { extractYear, formatAuthorsForInput, parseAuthorName, splitAuthorsInput } from "../extract/types.js";
 import { absoluteFilePath } from "../files.js";
 import { filingIdent } from "../filing.js";
-import { getOcrJob, isOcrAvailable, isOcrRunning, startReadingOcr } from "../ocr.js";
+import { activeReadingOp, getOcrJob, isOcrAvailable, startReadingOcr } from "../ocr.js";
 import { isExcludedByZoteroTag } from "../public/snapshot.js";
 import { parseQualityReport, type QualityRating } from "../quality.js";
 import {
@@ -1079,8 +1079,9 @@ export async function handleReadingsRoute(
 
       if (action === "archive") {
         const resolved = resolveReading(stores, uuid);
-        if (isOcrRunning(resolved.reading.uuid)) {
-          throw new ToolError("Cannot archive while OCR is currently running for this reading; wait for it to finish first.", "ocr_in_flight");
+        const busyOp = activeReadingOp(resolved.reading.uuid);
+        if (busyOp) {
+          throw new ToolError(`Cannot archive while ${busyOp} is currently in progress for this reading; wait for it to finish first.`, "op_in_flight");
         }
         const ts = now();
         stores.data.transaction(() => {

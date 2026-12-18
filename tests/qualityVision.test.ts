@@ -10,6 +10,7 @@ import { analyzeTextHealth, parseQualityReport } from "../src/quality.js";
 import { resolveReading } from "../src/readings.js";
 import { createHttpServer } from "../src/server.js";
 import { replaceReadingFileStream } from "../src/uploads.js";
+import { clearVisionTranscription, startVisionOcr } from "../src/visionOcr.js";
 import { makePdf, makeTestEnv } from "./fixtures.js";
 
 afterAll(async () => {
@@ -360,18 +361,35 @@ describe("Text/OCR quality indicator, file download/replace, and Gemini Vision O
         body: new Uint8Array(body),
       });
       expect(blockedRes.status).toBe(303);
-      expect(decodeURIComponent(blockedRes.headers.get("location") ?? "")).toContain("OCR is currently running");
+      expect(decodeURIComponent(blockedRes.headers.get("location") ?? "")).toContain("OCR is currently in progress");
 
       releaseOcr();
       await waitForOcrJob(ing.uuid);
 
-      // 3. Replace rejects cleanly if readings.sha256 changed concurrently while streaming
+      // 3. While replacement is streaming, Vision OCR, clearVisionTranscription, and archive are all blocked by the shared lock
       const stream = new PassThrough();
       const repPromise = replaceReadingFileStream(env.stores, ing.uuid, "late.pdf", stream, "owner");
+      expect(() => startVisionOcr(env.stores, ing.uuid, "owner")).toThrow(/file replacement is currently in progress/i);
+      await expect(clearVisionTranscription(env.stores, ing.uuid, "owner")).rejects.toThrow(/file replacement is currently in progress/i);
+      const archBlocked = await fetch(`${baseUrl}/admin/readings/${ing.uuid}/archive`, {
+        method: "POST",
+        redirect: "manual",
+        headers: { origin: baseUrl, "content-type": "application/x-www-form-urlencoded" },
+        body: "",
+      });
+      expect(archBlocked.status).toBe(303);
+      expect(decodeURIComponent(archBlocked.headers.get("location") ?? "")).toContain("file replacement is currently in progress");
+
       // Simulate another update changing sha256 before the stream finishes
       env.stores.data.prepare("UPDATE readings SET sha256 = ? WHERE uuid = ?").run("f".repeat(64), ing.uuid);
       stream.end(Buffer.from(makePdf([["Replacement text."]])));
       await expect(repPromise).rejects.toThrow(/changed while the replacement file was uploading/i);
+
+      // Restore sha256 so clearVisionTranscription can run and verify it holds the lock while awaiting indexReadings
+      env.stores.data.prepare("UPDATE readings SET sha256 = ? WHERE uuid = ?").run(ing.sha256, ing.uuid);
+      const clearPromise = clearVisionTranscription(env.stores, ing.uuid, "owner");
+      expect(() => startVisionOcr(env.stores, ing.uuid, "owner")).toThrow(/clearing transcription is currently in progress/i);
+      await clearPromise;
     } finally {
       await waitForOcrJob(ing.uuid);
       await new Promise<void>((r) => srv.close(() => r()));

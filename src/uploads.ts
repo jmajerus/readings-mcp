@@ -18,7 +18,7 @@ import type { Readable } from "node:stream";
 import { getMeta, now, recordChange, setMeta, type ReadingFormat } from "./db.js";
 import { detectFormat, ingestFile, ingestFileFromPath, sha256, storeFileFromPath } from "./files.js";
 import { indexReadings } from "./indexer.js";
-import { isOcrRunning } from "./ocr.js";
+import { acquireReadingOp } from "./ocr.js";
 import { publishSnapshot } from "./public/snapshot.js";
 import { type Stores, ToolError, resolveReading } from "./readings.js";
 
@@ -467,8 +467,6 @@ export interface ReplaceFileResult {
   public_error?: string;
 }
 
-const replacingUuids = new Set<string>();
-
 /**
  * Replaces an existing active reading's stored file in place (keeping the same UUID, metadata,
  * Zotero links, citekey, and permalink), immediately re-indexes it (re-anchoring any quotes),
@@ -483,20 +481,17 @@ export async function replaceReadingFileStream(
 ): Promise<ReplaceFileResult> {
   const resolved = resolveReading(s, ref);
   const r = resolved.reading;
-  const uuidKey = r.uuid.toLowerCase();
   if (r.status !== "active") {
     stream.destroy();
     throw new ToolError("Only active readings can have their file replaced.", "not_active");
   }
-  if (isOcrRunning(r.uuid)) {
+  let releaseOp: () => void;
+  try {
+    releaseOp = acquireReadingOp(r.uuid, "file replacement", "replace_in_flight");
+  } catch (err) {
     stream.destroy();
-    throw new ToolError("Cannot replace file while OCR is currently running for this reading; wait for it to finish first.", "ocr_in_flight");
+    throw err;
   }
-  if (replacingUuids.has(uuidKey)) {
-    stream.destroy();
-    throw new ToolError("A file replacement is already in progress for this reading; wait for it to finish first.", "replace_in_flight");
-  }
-  replacingUuids.add(uuidKey);
 
   const filename = safeUploadFilename(rawName);
   const part = join(stagingDir(s), `.replace-${randomBytes(6).toString("hex")}.part`);
@@ -551,10 +546,6 @@ export async function replaceReadingFileStream(
     }
 
     const newSha = hash.digest("hex");
-    if (isOcrRunning(r.uuid)) {
-      throw new ToolError("Cannot replace file while OCR is currently running for this reading.", "ocr_in_flight");
-    }
-
     const oldSha = r.sha256;
     const oldFormat = r.format;
     const preCheck = s.data.prepare("SELECT status, sha256 FROM readings WHERE uuid = ?").get(r.uuid) as
@@ -628,7 +619,7 @@ export async function replaceReadingFileStream(
       ...(publicError ? { public_error: publicError } : {}),
     };
   } finally {
-    replacingUuids.delete(uuidKey);
+    releaseOp();
     rmSync(part, { force: true });
   }
 }

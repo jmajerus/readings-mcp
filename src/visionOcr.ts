@@ -2,7 +2,7 @@ import { existsSync } from "node:fs";
 import { now, recordChange } from "./db.js";
 import { absoluteFilePath, readStoredFile } from "./files.js";
 import { indexReadings } from "./indexer.js";
-import { type OcrJobState, isOcrRunning, queueOcrJob } from "./ocr.js";
+import { type OcrJobState, acquireReadingOp, queueOcrJob } from "./ocr.js";
 import { extractPdf, renderPdfPage } from "./pdf.js";
 import { publishSnapshot } from "./public/snapshot.js";
 import { type Stores, ToolError, resolveReading } from "./readings.js";
@@ -339,42 +339,50 @@ export async function clearVisionTranscription(
 ): Promise<{ uuid: string; cleared: number; public_error?: string }> {
   const resolved = resolveReading(stores, ref);
   const r = resolved.reading;
-  if (isOcrRunning(r.uuid)) {
-    throw new ToolError("Cannot clear transcription while OCR is currently running for this reading.", "ocr_in_flight");
-  }
-  const ts = now();
-  const cleared = stores.data.transaction(() => {
-    const info = stores.data
-      .prepare("DELETE FROM page_transcriptions WHERE reading_uuid = ? AND sha256 = ?")
-      .run(r.uuid, r.sha256);
-    if (info.changes > 0) {
-      stores.data.prepare("UPDATE readings SET updated_at = ? WHERE uuid = ?").run(ts, r.uuid);
-      recordChange(stores.data, {
-        kind: "reading_transcription_cleared",
-        source: "admin",
-        reading_uuid: r.uuid,
-        title: resolved.effective.title,
-        detail: `pages=${info.changes}`,
-        actor,
-      });
-    }
-    return info.changes;
-  })();
+  const releaseOp = acquireReadingOp(r.uuid, "clearing transcription", "ocr_in_flight");
+  try {
+    const ts = now();
+    const cleared = stores.data.transaction(() => {
+      const cur = stores.data.prepare("SELECT status, sha256 FROM readings WHERE uuid = ?").get(r.uuid) as
+        | { status: string; sha256: string }
+        | undefined;
+      if (!cur || cur.status !== "active") {
+        throw new ToolError("Only active readings can have transcriptions cleared.", "not_active");
+      }
+      const info = stores.data
+        .prepare("DELETE FROM page_transcriptions WHERE reading_uuid = ? AND sha256 = ?")
+        .run(r.uuid, cur.sha256);
+      if (info.changes > 0) {
+        stores.data.prepare("UPDATE readings SET updated_at = ? WHERE uuid = ?").run(ts, r.uuid);
+        recordChange(stores.data, {
+          kind: "reading_transcription_cleared",
+          source: "admin",
+          reading_uuid: r.uuid,
+          title: resolved.effective.title,
+          detail: `pages=${info.changes}`,
+          actor,
+        });
+      }
+      return info.changes;
+    })();
 
-  await indexReadings(stores.data, stores.index, {
-    filesDir: stores.config.filesDir,
-    pandocPath: stores.config.pandocPath,
-    force: true,
-    uuids: [r.uuid],
-  });
+    await indexReadings(stores.data, stores.index, {
+      filesDir: stores.config.filesDir,
+      pandocPath: stores.config.pandocPath,
+      force: true,
+      uuids: [r.uuid],
+    });
 
-  let publicError: string | undefined;
-  if (stores.config.public) {
-    try {
-      await publishSnapshot(stores, stores.config.public);
-    } catch (err) {
-      publicError = err instanceof Error ? err.message : String(err);
+    let publicError: string | undefined;
+    if (stores.config.public) {
+      try {
+        await publishSnapshot(stores, stores.config.public);
+      } catch (err) {
+        publicError = err instanceof Error ? err.message : String(err);
+      }
     }
+    return { uuid: r.uuid, cleared, ...(publicError ? { public_error: publicError } : {}) };
+  } finally {
+    releaseOp();
   }
-  return { uuid: r.uuid, cleared, ...(publicError ? { public_error: publicError } : {}) };
 }
