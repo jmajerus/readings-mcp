@@ -3,6 +3,7 @@ import { labelToSend } from "@jmajerus/pdf-text";
 import { type ReaderAdjustRequest, type ReaderPagesResponse, readerParts, readerRange } from "@jmajerus/reader";
 import { reanchorAnchors } from "../anchors.js";
 import { releaseCitekey } from "../citekeys.js";
+import { archiveUrlFor } from "../config.js";
 import { formatAuthorsDisplay, resolveEffectiveReading } from "../csl.js";
 import {
   type Coverage,
@@ -14,6 +15,7 @@ import {
 } from "../db.js";
 import { parseAuthorName } from "../extract/types.js";
 import { filingIdent } from "../filing.js";
+import { isExcludedByZoteroTag } from "../public/snapshot.js";
 import {
   type Stores,
   ToolError,
@@ -294,6 +296,14 @@ function renderReadingDetail(stores: Stores, uuid: string, url: URL, actor: stri
         </section>`
       : "";
 
+  const archiveUrl = archiveUrlFor(stores.config.archiveUrl, r);
+  const catalogueUrl =
+    stores.config.public?.url &&
+    !r.public_exclude &&
+    !isExcludedByZoteroTag(eff.links, stores.config.public.excludeTags)
+      ? `${stores.config.public.url}/readings/${encodeURIComponent(r.uuid)}`
+      : null;
+
   const body = `<p class="sub"><a href="/admin/readings">← Readings</a></p>
     <h1>${esc(eff.title)}</h1>
     <p class="sub">
@@ -304,6 +314,8 @@ function renderReadingDetail(stores: Stores, uuid: string, url: URL, actor: stri
       ${readable ? `<a class="button primary" href="/admin/readings/${encodeURIComponent(r.uuid)}/read">Open in Reader</a>` : ""}
       ${eff.links.map((l) => `<a class="button" href="${esc(zoteroSelectUrl(stores, l.zotero_key))}">Show ${esc(l.zotero_key)} in Zotero</a>`).join("")}
       ${eff.url && /^https?:\/\//i.test(eff.url) ? `<a class="button" href="${esc(eff.url)}" target="_blank" rel="noopener noreferrer">Source URL ↗</a>` : ""}
+      ${catalogueUrl ? `<a class="button" href="${esc(catalogueUrl)}" target="_blank" rel="noopener noreferrer">Catalogue ↗</a>` : ""}
+      ${archiveUrl ? `<a class="button" href="${esc(archiveUrl)}" target="_blank" rel="noopener noreferrer">Public archive ↗</a>` : ""}
     </div>
 
     <div class="two-col">
@@ -347,6 +359,15 @@ function renderReadingDetail(stores: Stores, uuid: string, url: URL, actor: stri
 
           <label for="f-notes">Notes</label>
           <textarea id="f-notes" name="notes" rows="3">${esc(r.notes ?? "")}</textarea>
+
+          <label>Public sites</label>
+          <div style="display:flex;flex-direction:column;gap:6px;padding-top:4px;font-size:0.88rem">
+            <label style="padding:0;color:var(--text)"><input type="checkbox" name="public_exclude" value="1"${r.public_exclude ? " checked" : ""} style="width:auto;margin-right:6px">Exclude from public catalogue (<code>readings.majerus.us</code>)</label>
+            <label style="padding:0;color:var(--text)"><input type="checkbox" name="public_archive" value="1"${r.public_archive ? " checked" : ""} style="width:auto;margin-right:6px">Opt into public-domain / open-license archive (<code>readings.linkcite.org</code>)</label>
+          </div>
+
+          <label for="f-rights">Rights / license</label>
+          <input id="f-rights" type="text" name="rights_note" value="${esc(r.rights_note ?? "")}" placeholder="Required for public archive (e.g. Public domain, CC BY 4.0)">
 
           <span></span>
           <div><button type="submit" class="primary">Save metadata</button></div>
@@ -709,6 +730,15 @@ export async function handleReadingsRoute(
         const excerptRange = coverage === "excerpt" ? form.get("excerpt_range")?.trim() || null : null;
         const pagesRange = form.get("pages_range")?.trim() || null;
         const notes = form.get("notes")?.trim() || null;
+        const publicExclude = form.get("public_exclude") === "1" ? 1 : 0;
+        const publicArchive = form.get("public_archive") === "1" ? 1 : 0;
+        const rightsNote = form.get("rights_note")?.trim() || null;
+        if (publicArchive && publicExclude) {
+          throw new ToolError("Cannot both exclude from public sites and opt into the public-domain archive.");
+        }
+        if (publicArchive && !rightsNote) {
+          throw new ToolError("Provide a rights / license note before opting a reading into the public-domain archive.");
+        }
         const ts = now();
 
         stores.data.transaction(() => {
@@ -716,7 +746,8 @@ export async function handleReadingsRoute(
             .prepare(`
               UPDATE readings SET
                 title = ?, authors = ?, date = ?, year = ?, venue = ?, url = ?, item_type = ?,
-                coverage = ?, excerpt_range = ?, pages_range = ?, notes = ?, updated_at = ?
+                coverage = ?, excerpt_range = ?, pages_range = ?, notes = ?,
+                public_exclude = ?, public_archive = ?, rights_note = ?, updated_at = ?
               WHERE uuid = ?
             `)
             .run(
@@ -731,6 +762,9 @@ export async function handleReadingsRoute(
               excerptRange,
               pagesRange,
               notes,
+              publicExclude,
+              publicArchive,
+              rightsNote,
               ts,
               resolved.reading.uuid,
             );
@@ -739,7 +773,7 @@ export async function handleReadingsRoute(
             source: "admin",
             reading_uuid: resolved.reading.uuid,
             title,
-            detail: `type=${itemType}, coverage=${coverage}`,
+            detail: `type=${itemType}, coverage=${coverage}${publicExclude ? ", public_exclude=1" : ""}${publicArchive ? ", public_archive=1" : ""}`,
             actor,
           });
         })();

@@ -6,7 +6,7 @@ import {
   labelToSend,
   locate,
 } from "@jmajerus/pdf-text";
-import type { Config } from "./config.js";
+import { archiveUrlFor, type Config } from "./config.js";
 import {
   type Coverage,
   type DB,
@@ -787,6 +787,7 @@ export async function citePassage(stores: Stores, params: CiteParams) {
     warnings.push(`The citekey "${effective.citekey}" is only proposed: the reading isn't filed in Zotero. File it (file_reading, or zotero_add_item then pin_citekey) before the citekey is relied on.`);
   }
 
+  const archiveUrl = archiveUrlFor(stores.config.archiveUrl, reading);
   return {
     reading: effective.key,
     citekey: effective.citekey,
@@ -799,6 +800,7 @@ export async function citePassage(stores: Stores, params: CiteParams) {
     locator,
     locator_text: locatorText(locator),
     position,
+    ...(archiveUrl ? { archive_url: archiveUrl } : {}),
     ...(book ? { book } : {}),
     ...(anchor ? { anchor } : {}),
     ...(warnings.length ? { warnings } : {}),
@@ -1164,6 +1166,7 @@ export function readingsFeed(stores: Stores) {
       zotero: link
         ? { library: link.zotero_library, key: link.zotero_key, relation: link.relation, matched_by: matchedBy(link, r.uuid) }
         : null,
+      archive_url: archiveUrlFor(stores.config.archiveUrl, r),
       sha256: r.sha256,
       updated_at: r.updated_at,
     }];
@@ -1175,14 +1178,17 @@ export function readingsFeed(stores: Stores) {
 }
 
 export async function cslAnswer(stores: Stores, ref: string) {
-  const { effective } = resolveReading(stores, ref);
+  const { reading, effective } = resolveReading(stores, ref);
   const { csl, source } = await resolveCsl(effective, stores.config.holdingsUrl, stores.fetchFn);
+  const archiveUrl = archiveUrlFor(stores.config.archiveUrl, reading);
+  const item = archiveUrl && !csl.URL ? { ...csl, URL: archiveUrl } : csl;
   const payload = {
     key: effective.key,
     citekey: effective.citekey,
     citekey_source: effective.citekeySource,
     csl_source: source,
-    item: csl,
+    ...(archiveUrl ? { archive_url: archiveUrl } : {}),
+    item,
   };
   const body = JSON.stringify(payload);
   const etag = `"${createHash("sha256").update(body).digest("hex").slice(0, 32)}"`;

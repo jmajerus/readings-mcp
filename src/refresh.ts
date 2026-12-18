@@ -1,6 +1,7 @@
 import { now } from "./db.js";
 import { indexReadings, type IndexSummary } from "./indexer.js";
 import { pollPaperless, type PaperlessPollSummary } from "./paperless.js";
+import { publishSnapshot } from "./public/snapshot.js";
 import type { Stores } from "./readings.js";
 import { scanUploads, type UploadScanSummary } from "./uploads.js";
 import { syncZoteroMirror, type ZoteroSyncSummary } from "./zotero.js";
@@ -15,6 +16,7 @@ export interface RefreshSummary {
   uploads: UploadScanSummary;
   paperless: PaperlessPollSummary;
   index: IndexSummary;
+  public_error?: string;
 }
 
 let inFlight: Promise<RefreshSummary> | null = null;
@@ -102,6 +104,17 @@ export async function refresh(
       `index: total=${index.total}, indexed=${index.indexed}, skipped=${index.skipped}, relabeled=${index.relabeled}, pruned=${index.pruned}, errors=${index.errors.length}`,
     );
 
+    let publicError: string | null = null;
+    if (stores.config.public) {
+      try {
+        const pub = await publishSnapshot(stores, stores.config.public, (line) => logs.push(line));
+        logs.push(`public: readings=${pub.readings}, changed=${pub.changed}, link_errors=${pub.link_errors.length}`);
+      } catch (err) {
+        publicError = err instanceof Error ? err.message : String(err);
+        logs.push(`public: error (${publicError})`);
+      }
+    }
+
     const finishedAt = now();
     const ms = Date.now() - t0;
     const zoteroFetched = "upserted" in zotero ? zotero.upserted : 0;
@@ -111,12 +124,14 @@ export async function refresh(
       paperless.errors.length +
       (zoteroError ? 1 : 0) +
       (uploads.error ? 1 : 0) +
-      (paperless.error ? 1 : 0);
+      (paperless.error ? 1 : 0) +
+      (publicError ? 1 : 0);
 
     const firstError =
       zoteroError ??
       uploads.error ??
       paperless.error ??
+      (publicError ? `public: ${publicError}` : null) ??
       (uploads.errors[0] ? `upload ${uploads.errors[0].path}: ${uploads.errors[0].error}` : null) ??
       (paperless.errors[0] ? `paperless:${paperless.errors[0].paperless_id}: ${paperless.errors[0].error}` : null) ??
       (index.errors[0] ? `index ${index.errors[0].uuid}: ${index.errors[0].message}` : null);
@@ -137,7 +152,18 @@ export async function refresh(
       logs.join("\n"),
     );
 
-    return { trigger, started_at: startedAt, finished_at: finishedAt, ms, failed, zotero, uploads, paperless, index };
+    return {
+      trigger,
+      started_at: startedAt,
+      finished_at: finishedAt,
+      ms,
+      failed,
+      zotero,
+      uploads,
+      paperless,
+      index,
+      ...(publicError ? { public_error: publicError } : {}),
+    };
   };
 
   const prev = inFlight;

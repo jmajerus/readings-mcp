@@ -11,9 +11,10 @@ import { parseAuthorName } from "./extract/types.js";
 import { ingestFile } from "./files.js";
 import { indexReadings } from "./indexer.js";
 import { stopPdfWorkers } from "./pdf.js";
+import { publishSnapshot } from "./public/snapshot.js";
 import { pinCitekey, readingsStatus, type Stores } from "./readings.js";
 import { refresh, startRefreshLoop } from "./refresh.js";
-import { createHttpServer, serveStdio } from "./server.js";
+import { createHttpServer, createPublicServer, serveStdio } from "./server.js";
 
 function parseFlags(args: string[]): { positional: string[]; flags: Record<string, string | boolean | string[]> } {
   const positional: string[] = [];
@@ -79,7 +80,8 @@ Commands:
   index [--force] [ids]  Index active readings whose bytes or extractor changed
   reindex [ids]          Force re-extraction of all (or listed) readings
   sync                   Sync Zotero mirror from holdings-mcp and index readings
-  serve                  Start the HTTP MCP + LAN API server
+  publish                Rebuild the public catalogue snapshot (public.db) immediately
+  serve                  Start the HTTP MCP + LAN API server (and public catalogue on port 8001 if enabled)
   stdio                  Run the MCP server over stdio
   status                 Print inventory and index summary JSON
   backup <dest>          Create an online SQLite backup of data.db at <dest>`);
@@ -164,6 +166,15 @@ async function main() {
       return;
     }
 
+    if (cmd === "publish") {
+      if (!stores.config.public) {
+        throw new Error("Public catalogue is off (set READINGS_PUBLIC=catalogue to enable it).");
+      }
+      const summary = await publishSnapshot(stores, stores.config.public, (line) => console.error(line));
+      console.log(JSON.stringify({ file: stores.config.public.file, ...summary }, null, 2));
+      return;
+    }
+
     if (cmd === "status") {
       console.log(JSON.stringify(readingsStatus(stores), null, 2));
       return;
@@ -210,6 +221,7 @@ async function main() {
       const host = strFlag(flags, "host") ?? stores.config.host;
       const port = Number(strFlag(flags, "port") ?? stores.config.port);
       const server = createHttpServer(stores);
+      let publicServer: ReturnType<typeof createPublicServer> | null = null;
       let stopLoop: (() => void) | null = null;
 
       await new Promise<void>((resolveListen, rejectListen) => {
@@ -217,6 +229,15 @@ async function main() {
         server.listen(port, host, () => resolveListen());
       });
       console.log(`[readings-mcp] listening on http://${host}:${port}`);
+
+      if (stores.config.public && stores.config.public.port !== null) {
+        publicServer = createPublicServer(stores.config.public.file);
+        await new Promise<void>((resolveListen, rejectListen) => {
+          publicServer!.once("error", rejectListen);
+          publicServer!.listen(stores.config.public!.port!, host, () => resolveListen());
+        });
+        console.log(`[readings-mcp] public catalogue on http://${host}:${stores.config.public.port}`);
+      }
 
       // Initial background refresh at startup + periodic timer
       refresh(stores, { trigger: "startup" }).catch((err) => {
@@ -226,6 +247,7 @@ async function main() {
 
       const shutdown = async () => {
         stopLoop?.();
+        if (publicServer) await new Promise<void>((r) => publicServer!.close(() => r()));
         await new Promise<void>((r) => server.close(() => r()));
         await stopPdfWorkers();
         closeStores(stores);
