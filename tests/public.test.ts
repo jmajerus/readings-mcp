@@ -1,3 +1,4 @@
+import { mkdirSync, readdirSync } from "node:fs";
 import type { AddressInfo } from "node:net";
 import { join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
@@ -6,6 +7,7 @@ import { indexReadings } from "../src/indexer.js";
 import { stopPdfWorkers } from "../src/pdf.js";
 import { publishSnapshot } from "../src/public/snapshot.js";
 import { citePassage, cslAnswer, pinCitekey, readingsFeed } from "../src/readings.js";
+import { refresh } from "../src/refresh.js";
 import { createHttpServer, createPublicServer } from "../src/server.js";
 import { makeTestEnv } from "./fixtures.js";
 
@@ -295,6 +297,107 @@ Another private body sentence that stays out of public.db.
       const healthHtml = await (await fetch(`${adminBase}/admin/health`)).text();
       expect(healthHtml).toContain("https://readings.majerus.us");
       expect(healthHtml).toContain("https://readings.linkcite.org");
+    } finally {
+      await new Promise<void>((r) => adminSrv.close(() => r()));
+      await new Promise<void>((r) => pubSrv.close(() => r()));
+      env.cleanup();
+    }
+  });
+
+  it("strips credentialed URLs, hides Catalogue link for Zotero-excluded items, handles concurrent snapshot builds, and records publish failures in refresh", async () => {
+    const env = makeTestEnv();
+    const publicDbPath = join(env.dir, "public.db");
+    env.stores.config.zotero.apiBase = "off";
+    env.stores.config.public = {
+      level: "catalogue",
+      title: "Readings",
+      url: "https://readings.majerus.us",
+      holdings: null,
+      links: [],
+      file: publicDbPath,
+      port: 8001,
+      excludeTags: ["private"],
+    };
+
+    const credReading = ingestFile(env.stores.data, env.stores.config.filesDir, {
+      bytes: Buffer.from("---\ntitle: Credentialed Source Essay\nauthor: Ada Lovelace\ndate: 1843\n---\n\nAnalytical notes.\n", "utf8"),
+      filename: "cred.md",
+      sourceKind: "cli",
+      url: "https://alice:supersecret@example.com/private-feed/essay",
+    });
+
+    const zotPrivate = ingestFile(env.stores.data, env.stores.config.filesDir, {
+      bytes: Buffer.from("---\ntitle: Zotero Tagged Private\nauthor: Charles Babbage\ndate: 1844\n---\n\nPrivate draft.\n", "utf8"),
+      filename: "zot-priv.md",
+      sourceKind: "cli",
+    });
+    env.stores.index
+      .prepare(
+        "INSERT INTO zotero_items (key, version, item_type, title, creators, year, citekey, trashed, data) VALUES ('ZPRIV001', 1, 'webpage', 'Zotero Tagged Private', '[]', 1844, 'babbage1844', 0, ?)",
+      )
+      .run(JSON.stringify({ tags: [{ tag: "Private" }] }));
+    pinCitekey(env.stores, { reading: zotPrivate.uuid, zotero_key: "ZPRIV001", relation: "same" });
+
+    await indexReadings(env.stores.data, env.stores.index, { filesDir: env.stores.config.filesDir });
+
+    const adminSrv = createHttpServer(env.stores);
+    await new Promise<void>((r) => adminSrv.listen(0, "127.0.0.1", r));
+    const adminBase = `http://127.0.0.1:${(adminSrv.address() as AddressInfo).port}`;
+
+    const pubSrv = createPublicServer(publicDbPath);
+    await new Promise<void>((r) => pubSrv.listen(0, "127.0.0.1", r));
+    const pubBase = `http://127.0.0.1:${(pubSrv.address() as AddressInfo).port}`;
+
+    try {
+      // 1. Concurrent publishSnapshot runs use unique temp paths, succeed, and leave no .tmp files
+      const [snapA, snapB] = await Promise.all([
+        publishSnapshot(env.stores, env.stores.config.public!),
+        publishSnapshot(env.stores, env.stores.config.public!),
+      ]);
+      expect(snapA.readings).toBe(1);
+      expect(snapB.readings).toBe(1);
+      const leftovers = readdirSync(env.dir).filter((f) => f.includes(".tmp"));
+      expect(leftovers).toEqual([]);
+
+      // 2. Credentialed URL is stripped from public.db and public HTML
+      const entryRes = await fetch(`${pubBase}/readings/${credReading.uuid}`);
+      expect(entryRes.status).toBe(200);
+      const entryHtml = await entryRes.text();
+      expect(entryHtml).toContain("Credentialed Source Essay");
+      expect(entryHtml).not.toContain("supersecret");
+      expect(entryHtml).not.toContain("alice:");
+      expect(entryHtml).not.toContain("example.com/private-feed");
+
+      // 3. Admin detail page shows "Catalogue ↗" for publishable reading, suppresses it for Zotero-tag-excluded reading
+      const pubAdminHtml = await (await fetch(`${adminBase}/admin/readings/${credReading.uuid}`)).text();
+      expect(pubAdminHtml).toContain(`https://readings.majerus.us/readings/${credReading.uuid}`);
+      const privAdminHtml = await (await fetch(`${adminBase}/admin/readings/${zotPrivate.uuid}`)).text();
+      expect(privAdminHtml).not.toContain(`https://readings.majerus.us/readings/${zotPrivate.uuid}`);
+
+      // 4. Snapshot publish failure during refresh() increments failed, records public_error in refresh_runs, and surfaces in /admin/sync
+      const badTargetDir = join(env.dir, "public-db-is-a-directory");
+      mkdirSync(badTargetDir, { recursive: true });
+      env.stores.config.public!.file = badTargetDir;
+
+      const summary = await refresh(env.stores, { trigger: "test-public-fail", force: true, skipZotero: true, skipUploads: true, skipPaperless: true });
+      expect(summary.failed).toBeGreaterThanOrEqual(1);
+      expect(summary.public_error).toBeTruthy();
+
+      const runRow = env.stores.index
+        .prepare("SELECT failed, error FROM refresh_runs WHERE trigger = 'test-public-fail' ORDER BY id DESC LIMIT 1")
+        .get() as { failed: number; error: string | null } | undefined;
+      expect(runRow?.failed).toBeGreaterThanOrEqual(1);
+      expect(runRow?.error).toMatch(/^public:/);
+
+      const syncRes = await fetch(`${adminBase}/admin/sync`, {
+        method: "POST",
+        redirect: "manual",
+        headers: { origin: adminBase },
+      });
+      expect(syncRes.status).toBe(303);
+      const loc = syncRes.headers.get("location") ?? "";
+      expect(loc).toContain("error=");
+      expect(decodeURIComponent(loc)).toContain("public:");
     } finally {
       await new Promise<void>((r) => adminSrv.close(() => r()));
       await new Promise<void>((r) => pubSrv.close(() => r()));

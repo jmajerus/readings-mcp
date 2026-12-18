@@ -1,9 +1,9 @@
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, renameSync, rmSync } from "node:fs";
 import { dirname } from "node:path";
 import Database from "better-sqlite3";
 import { archiveUrlFor, type PublicConfig } from "../config.js";
-import { resolveEffectiveReading } from "../csl.js";
+import { type EffectiveReading, resolveEffectiveReading } from "../csl.js";
 import type { ReadingRow } from "../db.js";
 import { isFileNameTitle } from "../locators.js";
 import type { Stores } from "../readings.js";
@@ -95,15 +95,32 @@ function safeHttpUrl(raw: string | null | undefined): string | null {
   if (!raw?.trim()) return null;
   try {
     const u = new URL(raw.trim());
-    return u.protocol === "http:" || u.protocol === "https:" ? u.toString() : null;
+    if (u.protocol !== "http:" && u.protocol !== "https:") return null;
+    if (u.username || u.password) return null;
+    return u.toString();
   } catch {
     return null;
   }
 }
 
+/** Whether any linked Zotero item carries a tag listed in `excludeTags` (case-insensitive). */
+export function isExcludedByZoteroTag(links: EffectiveReading["links"], excludeTags: string[]): boolean {
+  if (!excludeTags.length) return false;
+  const excluded = new Set(excludeTags.map((t) => t.toLowerCase()));
+  for (const l of links) {
+    if (!l.item?.data) continue;
+    try {
+      const parsed = JSON.parse(l.item.data) as { tags?: { tag?: string }[] };
+      if (parsed.tags?.some((t) => t.tag && excluded.has(t.tag.toLowerCase()))) return true;
+    } catch {
+      /* ignore malformed Zotero JSON */
+    }
+  }
+  return false;
+}
+
 /** The rows the public catalogue publishes, sorted by author/year/title. Metadata + outline titles only. */
 export function publicReadings(s: Stores, excludeTags: string[]): PublicReadingRow[] {
-  const excluded = new Set(excludeTags.map((t) => t.toLowerCase()));
   const active = s.data
     .prepare("SELECT * FROM readings WHERE status = 'active' AND public_exclude = 0 ORDER BY uuid ASC")
     .all() as ReadingRow[];
@@ -112,21 +129,7 @@ export function publicReadings(s: Stores, excludeTags: string[]): PublicReadingR
   const out: PublicReadingRow[] = [];
   for (const r of active) {
     const eff = resolveEffectiveReading(s.data, s.index, r);
-    // Respect Zotero exclusion tags (e.g. "private") on any linked Zotero item
-    let hasExcludedTag = false;
-    for (const l of eff.links) {
-      if (!l.item?.data) continue;
-      try {
-        const parsed = JSON.parse(l.item.data) as { tags?: { tag?: string }[] };
-        if (parsed.tags?.some((t) => t.tag && excluded.has(t.tag.toLowerCase()))) {
-          hasExcludedTag = true;
-          break;
-        }
-      } catch {
-        /* ignore malformed Zotero JSON */
-      }
-    }
-    if (hasExcludedTag) continue;
+    if (isExcludedByZoteroTag(eff.links, excludeTags)) continue;
 
     const primaryLink = eff.links.find((l) => l.relation === "same") ?? eff.links.find((l) => l.relation === "excerpt_of") ?? null;
     const authors = eff.authors
@@ -219,35 +222,39 @@ export function buildSnapshot(s: Stores, p: PublicConfig, sites: LinkedSite[]): 
   }
 
   mkdirSync(dirname(p.file), { recursive: true });
-  const tmp = `${p.file}.tmp`;
-  rmSync(tmp, { force: true });
-  const db = new Database(tmp);
+  const tmp = `${p.file}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
   try {
-    db.exec(SCHEMA);
-    db.transaction(() => {
-      const m = db.prepare("INSERT INTO meta (key, value) VALUES (?, ?)");
-      for (const [k, v] of Object.entries({ ...meta, hash, built_at: new Date().toISOString() })) m.run(k, v);
-      const ins = db.prepare(`
-        INSERT INTO readings (
-          uuid, citekey, item_type, title, authors, year, date, venue, url, accessed_at, pages,
-          coverage, excerpt_range, outline, zotero_key, zotero_relation, archive_url, rights_note, added, sort
-        ) VALUES (
-          @uuid, @citekey, @item_type, @title, @authors, @year, @date, @venue, @url, @accessed_at, @pages,
-          @coverage, @excerpt_range, @outline, @zotero_key, @zotero_relation, @archive_url, @rights_note, @added, @sort
-        )
-      `);
-      for (const r of readings) ins.run(r);
-      const insAlias = db.prepare("INSERT INTO aliases (old_uuid, uuid) VALUES (?, ?)");
-      for (const a of aliases) insAlias.run(a.old_uuid, a.uuid);
-      const insSite = db.prepare("INSERT INTO sites (url, name, kind, fetched_at, keys) VALUES (?, ?, ?, ?, ?)");
-      for (const x of sites) insSite.run(x.url, x.name, x.kind, x.fetched_at, JSON.stringify(x.keys));
-      const insLink = db.prepare("INSERT INTO links (reading_uuid, site_url, path) VALUES (?, ?, ?)");
-      for (const l of links) insLink.run(l.reading_uuid, l.site_url, l.path);
-    })();
-  } finally {
-    db.close();
+    const db = new Database(tmp);
+    try {
+      db.exec(SCHEMA);
+      db.transaction(() => {
+        const m = db.prepare("INSERT INTO meta (key, value) VALUES (?, ?)");
+        for (const [k, v] of Object.entries({ ...meta, hash, built_at: new Date().toISOString() })) m.run(k, v);
+        const ins = db.prepare(`
+          INSERT INTO readings (
+            uuid, citekey, item_type, title, authors, year, date, venue, url, accessed_at, pages,
+            coverage, excerpt_range, outline, zotero_key, zotero_relation, archive_url, rights_note, added, sort
+          ) VALUES (
+            @uuid, @citekey, @item_type, @title, @authors, @year, @date, @venue, @url, @accessed_at, @pages,
+            @coverage, @excerpt_range, @outline, @zotero_key, @zotero_relation, @archive_url, @rights_note, @added, @sort
+          )
+        `);
+        for (const r of readings) ins.run(r);
+        const insAlias = db.prepare("INSERT INTO aliases (old_uuid, uuid) VALUES (?, ?)");
+        for (const a of aliases) insAlias.run(a.old_uuid, a.uuid);
+        const insSite = db.prepare("INSERT INTO sites (url, name, kind, fetched_at, keys) VALUES (?, ?, ?, ?, ?)");
+        for (const x of sites) insSite.run(x.url, x.name, x.kind, x.fetched_at, JSON.stringify(x.keys));
+        const insLink = db.prepare("INSERT INTO links (reading_uuid, site_url, path) VALUES (?, ?, ?)");
+        for (const l of links) insLink.run(l.reading_uuid, l.site_url, l.path);
+      })();
+    } finally {
+      db.close();
+    }
+    renameSync(tmp, p.file);
+  } catch (err) {
+    rmSync(tmp, { force: true });
+    throw err;
   }
-  renameSync(tmp, p.file);
   return { changed: true, readings: readings.length };
 }
 

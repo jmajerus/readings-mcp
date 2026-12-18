@@ -15,6 +15,7 @@ import {
 } from "../db.js";
 import { parseAuthorName } from "../extract/types.js";
 import { filingIdent } from "../filing.js";
+import { isExcludedByZoteroTag } from "../public/snapshot.js";
 import {
   type Stores,
   ToolError,
@@ -297,7 +298,9 @@ function renderReadingDetail(stores: Stores, uuid: string, url: URL, actor: stri
 
   const archiveUrl = archiveUrlFor(stores.config.archiveUrl, r);
   const catalogueUrl =
-    stores.config.public?.url && !r.public_exclude
+    stores.config.public?.url &&
+    !r.public_exclude &&
+    !isExcludedByZoteroTag(eff.links, stores.config.public.excludeTags)
       ? `${stores.config.public.url}/readings/${encodeURIComponent(r.uuid)}`
       : null;
 

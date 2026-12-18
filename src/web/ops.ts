@@ -395,6 +395,7 @@ export async function handleOpsRoute(
       ("error" in summary.zotero ? summary.zotero.error : undefined) ??
       summary.uploads.error ??
       summary.paperless.error ??
+      (summary.public_error ? `public: ${summary.public_error}` : undefined) ??
       (summary.uploads.errors[0] ? `upload ${summary.uploads.errors[0].path}: ${summary.uploads.errors[0].error}` : undefined) ??
       (summary.paperless.errors[0] ? `paperless:${summary.paperless.errors[0].paperless_id}: ${summary.paperless.errors[0].error}` : undefined) ??
       (summary.index.errors[0] ? `index ${summary.index.errors[0].uuid}: ${summary.index.errors[0].message}` : undefined);
