@@ -1,4 +1,4 @@
-import { chmodSync, existsSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, writeFileSync } from "node:fs";
 import type { AddressInfo } from "node:net";
 import { join } from "node:path";
 import { afterAll, beforeEach, describe, expect, it } from "vitest";
@@ -141,6 +141,18 @@ copyFileSync(${JSON.stringify(ocrPdfFixture)}, outPath);
       expect(afterHtml).toContain("Open in Reader");
       expect(afterHtml).toContain("OCR complete");
       expect(afterHtml).not.toContain("No embedded text layer");
+
+      // Replayed POST /ocr on the now-indexed PDF is rejected cleanly without touching its hash
+      const shaAfterOcr = after.reading.sha256;
+      const replayRes = await fetch(`${baseUrl}/admin/readings/${ing.uuid}/ocr`, {
+        method: "POST",
+        redirect: "manual",
+        headers,
+        body: "",
+      });
+      expect(replayRes.status).toBe(303);
+      expect(decodeURIComponent(replayRes.headers.get("location") ?? "")).toContain("already has indexed text");
+      expect(resolveReading(env.stores, ing.uuid).reading.sha256).toBe(shaAfterOcr);
     } finally {
       writeFileSync(gateFile, "go");
       await waitForOcrJob(ing.uuid);
@@ -215,6 +227,70 @@ process.exit(8);
       expect(offHtml).not.toContain("Run OCR now");
       const healthOff = await (await fetch(`${baseUrl}/admin/health`)).text();
       expect(healthOff).toContain("<dt>Local OCR</dt><dd><code>off</code></dd>");
+    } finally {
+      await waitForOcrJob(scanned.uuid);
+      await new Promise<void>((r) => srv.close(() => r()));
+      env.cleanup();
+    }
+  });
+
+  it("surfaces public catalogue snapshot refresh failures in the OCR job result and warning banner", async () => {
+    const env = makeTestEnv();
+    const ocrPdfFixture = join(env.dir, "ocr-pub.pdf");
+    writeFileSync(ocrPdfFixture, makePdf([["Recognized OCR text for public snapshot test."]]));
+    const fakeOcr = writeFakeOcr(
+      env.dir,
+      "pub-ocrmypdf.mjs",
+      `
+import { copyFileSync } from "node:fs";
+const args = process.argv.slice(2);
+if (args.includes("--version")) { console.log("16.0.0"); process.exit(0); }
+copyFileSync(${JSON.stringify(ocrPdfFixture)}, args[args.length - 1]);
+`,
+    );
+    const badPublicTarget = join(env.dir, "public-db-dir");
+    mkdirSync(badPublicTarget, { recursive: true });
+    env.stores.config.ocrPath = fakeOcr;
+    env.stores.config.public = {
+      level: "catalogue",
+      title: "Readings",
+      url: "https://readings.majerus.us",
+      holdings: null,
+      links: [],
+      file: badPublicTarget,
+      port: 8001,
+      excludeTags: ["private"],
+    };
+
+    const scanned = ingestFile(env.stores.data, env.stores.config.filesDir, {
+      bytes: makePdf([[""]]),
+      filename: "scan-pub-fail.pdf",
+      sourceKind: "upload",
+      title: "Scan With Public Failure",
+    });
+    await indexReadings(env.stores.data, env.stores.index, { filesDir: env.stores.config.filesDir });
+
+    const srv = createHttpServer(env.stores);
+    await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+    const baseUrl = `http://127.0.0.1:${(srv.address() as AddressInfo).port}`;
+
+    try {
+      const startRes = await fetch(`${baseUrl}/admin/readings/${scanned.uuid}/ocr`, {
+        method: "POST",
+        redirect: "manual",
+        headers: { origin: baseUrl, "content-type": "application/x-www-form-urlencoded" },
+        body: "",
+      });
+      expect(startRes.status).toBe(303);
+
+      const job = await waitForOcrJob(scanned.uuid);
+      expect(job?.status).toBe("done");
+      expect(job?.public_error).toBeTruthy();
+      expect(job?.message).toContain("Public catalogue refresh failed:");
+
+      const detailHtml = await (await fetch(`${baseUrl}/admin/readings/${scanned.uuid}`)).text();
+      expect(detailHtml).toContain('<div class="banner warn">');
+      expect(detailHtml).toContain("Public catalogue refresh failed:");
     } finally {
       await waitForOcrJob(scanned.uuid);
       await new Promise<void>((r) => srv.close(() => r()));

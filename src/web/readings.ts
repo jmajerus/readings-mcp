@@ -324,7 +324,7 @@ function renderReadingDetail(stores: Stores, uuid: string, url: URL, actor: stri
       : ocrJob?.status === "error"
         ? `<div class="banner err"><strong>Last OCR run failed:</strong> ${esc(ocrJob.error ?? "Unknown error")}</div>`
         : ocrJob?.status === "done" && ocrJob.message && !url.searchParams.get("notice")
-          ? `<div class="banner ${file?.status === "indexed" ? "ok" : "warn"}">${esc(ocrJob.message)}</div>`
+          ? `<div class="banner ${file?.status === "indexed" && !ocrJob.public_error ? "ok" : "warn"}">${esc(ocrJob.message)}</div>`
           : "";
 
   const noTextNotice =

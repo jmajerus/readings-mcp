@@ -26,6 +26,7 @@ export interface OcrJobState {
   finished_at?: string;
   actor: string;
   message?: string;
+  public_error?: string;
   error?: string;
 }
 
@@ -230,12 +231,20 @@ async function executeOcrJob(
       .get(uuid) as { status: string; page_count: number | null; text_chars: number | null; error: string | null } | undefined;
 
     if (fileRow?.status === "indexed") {
+      let publicError: string | null = null;
       if (stores.config.public) {
-        await publishSnapshot(stores, stores.config.public).catch(() => undefined);
+        try {
+          await publishSnapshot(stores, stores.config.public);
+        } catch (err) {
+          publicError = err instanceof Error ? err.message : String(err);
+        }
       }
       job.status = "done";
       job.finished_at = now();
-      job.message = `OCR complete: indexed ${fileRow.page_count ?? 0} page(s) (${fileRow.text_chars ?? 0} chars).`;
+      job.message = `OCR complete: indexed ${fileRow.page_count ?? 0} page(s) (${fileRow.text_chars ?? 0} chars).${
+        publicError ? ` Public catalogue refresh failed: ${publicError}` : ""
+      }`;
+      if (publicError) job.public_error = publicError;
     } else if (fileRow?.status === "no_text") {
       job.status = "done";
       job.finished_at = now();
@@ -278,6 +287,15 @@ export function startReadingOcr(stores: Stores, ref: string, actor: string): Ocr
   }
   if (r.format !== "pdf") {
     throw new ToolError(`OCR applies only to PDF readings (this reading is ${r.format}).`, "not_pdf");
+  }
+  if (resolved.file?.status !== "no_text") {
+    const curStatus = resolved.file?.status ?? "unindexed";
+    throw new ToolError(
+      curStatus === "indexed"
+        ? "This PDF already has indexed text; OCR is only needed for image-only (no_text) PDFs."
+        : `OCR is only available for PDFs with index status no_text (current status: ${curStatus}).`,
+      curStatus === "indexed" ? "already_indexed" : "not_no_text",
+    );
   }
   const inputPath = absoluteFilePath(stores.config.filesDir, r.file_path);
   if (!existsSync(inputPath)) {
