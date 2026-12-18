@@ -3,6 +3,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { dirname, join } from "node:path";
 import { intakeWorklist } from "../filing.js";
 import { SERVER_VERSION } from "../mcp.js";
+import { isOcrAvailable } from "../ocr.js";
 import { type Stores, readingsStatus } from "../readings.js";
 import { refresh } from "../refresh.js";
 import {
@@ -285,6 +286,11 @@ function renderHealthPage(stores: Stores, actor: string): string {
           <dt>Canonical files/</dt><dd><code>${esc(cfg.filesDir)}</code></dd>
           <dt>Upload drop folder</dt><dd><code>${esc(cfg.uploadDir ?? "off")}</code></dd>
           <dt>Pandoc binary</dt><dd><code>${esc(cfg.pandocPath)}</code></dd>
+          <dt>Local OCR</dt><dd>${
+            cfg.ocrPath
+              ? `<code>${esc(cfg.ocrPath)}</code> (lang: <code>${esc(cfg.ocrLang)}</code>) ${isOcrAvailable(cfg.ocrPath) ? badge("available", "good") : badge("not installed", "warn")}`
+              : `<code>off</code>`
+          }</dd>
         </dl>
       </section>
 

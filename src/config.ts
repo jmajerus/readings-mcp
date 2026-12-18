@@ -20,6 +20,8 @@ import { dirname, join } from "node:path";
  *   READINGS_PAPERLESS_TAG       Paperless-ngx tag filter (reading)
  *   READINGS_PAPERLESS_DOC_TYPE  optional Paperless-ngx document type filter
  *   READINGS_PANDOC_PATH         Pandoc >= 3.1 binary for DOCX/EPUB extraction (pandoc)
+ *   READINGS_OCR_PATH            ocrmypdf binary for on-demand in-place PDF OCR (ocrmypdf; off)
+ *   READINGS_OCR_LANG            Tesseract language(s) passed to ocrmypdf -l (eng)
  *   READINGS_HOST, READINGS_PORT where serve listens (0.0.0.0:8000)
  *   READINGS_REFRESH_SECONDS     how often serve syncs and indexes (600; 0 for only at start)
  *   READINGS_PUBLIC              public catalogue level: none (default) | catalogue
@@ -66,6 +68,8 @@ export interface Config {
   public: PublicConfig | null;
   archiveUrl: string | null;
   pandocPath: string;
+  ocrPath: string | null;
+  ocrLang: string;
   host: string;
   port: number;
   refreshSeconds: number;
@@ -127,6 +131,11 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
       : null,
     archiveUrl,
     pandocPath: value(env, "READINGS_PANDOC_PATH") ?? "pandoc",
+    ocrPath: (() => {
+      const raw = value(env, "READINGS_OCR_PATH") ?? "ocrmypdf";
+      return raw.toLowerCase() === "off" ? null : raw;
+    })(),
+    ocrLang: value(env, "READINGS_OCR_LANG") ?? "eng",
     host: value(env, "READINGS_HOST") ?? "0.0.0.0",
     port: Number(value(env, "READINGS_PORT") ?? 8000),
     refreshSeconds: Number(value(env, "READINGS_REFRESH_SECONDS") ?? 600),
