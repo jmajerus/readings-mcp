@@ -21,10 +21,13 @@ import { type Stores, ToolError, resolveReading } from "./readings.js";
 
 export interface OcrJobState {
   uuid: string;
+  engine: "ocrmypdf" | "gemini";
+  model?: string;
   status: "running" | "done" | "error";
   started_at: string;
   finished_at?: string;
   actor: string;
+  progress?: string;
   message?: string;
   public_error?: string;
   error?: string;
@@ -96,7 +99,7 @@ async function sha256File(filePath: string): Promise<string> {
 
 function runOcrCommand(ocrPath: string, lang: string, inputPath: string, outputPath: string): Promise<void> {
   return new Promise((resolveRun, rejectRun) => {
-    const args = ["--skip-text", "--output-type", "pdfa", "-l", lang, "--jobs", "2", resolve(inputPath), resolve(outputPath)];
+    const args = ["--skip-text", "--deskew", "--output-type", "pdfa", "-l", lang, "--jobs", "2", resolve(inputPath), resolve(outputPath)];
     const child = spawn(ocrPath, args, { stdio: ["ignore", "pipe", "pipe"] });
     let stderr = "";
     let timedOut = false;
@@ -267,6 +270,47 @@ async function executeOcrJob(
 }
 
 /**
+ * Shared sequential job queue and per-reading lock used by both local `ocrmypdf` and
+ * frontier Gemini Vision OCR so only one OCR job runs at a time and archive/replace guards
+ * cover both engines uniformly.
+ */
+export function queueOcrJob(
+  uuid: string,
+  meta: { engine: "ocrmypdf" | "gemini"; model?: string; actor: string; progress?: string },
+  runner: (job: OcrJobState) => Promise<OcrJobState>,
+): OcrJobState {
+  const key = uuid.toLowerCase();
+  if (jobs.get(key)?.status === "running") {
+    throw new ToolError("OCR is already running for this reading.", "ocr_in_flight");
+  }
+
+  const job: OcrJobState = {
+    uuid,
+    engine: meta.engine,
+    ...(meta.model ? { model: meta.model } : {}),
+    status: "running",
+    started_at: now(),
+    actor: meta.actor,
+    ...(meta.progress ? { progress: meta.progress } : {}),
+  };
+  jobs.set(key, job);
+
+  const runPromise = ocrQueue.then(async () => {
+    try {
+      return await runner(job);
+    } finally {
+      pruneOldJobs();
+    }
+  });
+  jobPromises.set(key, runPromise);
+  ocrQueue = runPromise.then(
+    () => undefined,
+    () => undefined,
+  );
+  return job;
+}
+
+/**
  * Validates preconditions and queues an in-place `ocrmypdf` job for an active PDF reading.
  * Returns immediately with `{ status: "running", ... }` while OCR runs sequentially in the background.
  */
@@ -302,24 +346,7 @@ export function startReadingOcr(stores: Stores, ref: string, actor: string): Ocr
     throw new ToolError("Stored PDF file is missing on disk.", "missing_file");
   }
 
-  const key = r.uuid.toLowerCase();
-  if (jobs.get(key)?.status === "running") {
-    throw new ToolError("OCR is already running for this reading.", "ocr_in_flight");
-  }
-
-  const job: OcrJobState = {
-    uuid: r.uuid,
-    status: "running",
-    started_at: now(),
-    actor,
-  };
-  jobs.set(key, job);
-
-  const runPromise = ocrQueue.then(() => executeOcrJob(stores, r.uuid, r.sha256, inputPath, ocrPath, ocrLang, actor, job));
-  jobPromises.set(key, runPromise);
-  ocrQueue = runPromise.then(
-    () => undefined,
-    () => undefined,
+  return queueOcrJob(r.uuid, { engine: "ocrmypdf", actor }, (job) =>
+    executeOcrJob(stores, r.uuid, r.sha256, inputPath, ocrPath, ocrLang, actor, job),
   );
-  return job;
 }

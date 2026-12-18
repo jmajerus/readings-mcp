@@ -6,6 +6,7 @@ import { currentExtractorVersion, extractReading } from "./extract/index.js";
 import { readStoredFile } from "./files.js";
 import { reanchorAnchors } from "./anchors.js";
 import { LABEL_RULES, decideLabels, numberingOf } from "./labels.js";
+import { analyzeTextHealth, type TranscriptionMeta } from "./quality.js";
 
 export interface IndexSummary {
   total: number;
@@ -348,8 +349,49 @@ export async function indexReadings(
       let qualityJson: string | null = null;
       let labels: (string | null)[] = extracted.pages.map(() => null);
       const pdfMeta: ProducerInfo = extracted.pdfMetadata ?? { producer: null, creator: null };
+      let transcriptionMeta: TranscriptionMeta | null = null;
 
       if (reading.format === "pdf") {
+        // Overlay canonical per-page transcriptions (e.g. Gemini Vision OCR) stored in data.db
+        const trRows = data
+          .prepare(
+            "SELECT page_index, text, margins, engine, model, created_at FROM page_transcriptions WHERE reading_uuid = ? AND sha256 = ? ORDER BY page_index ASC",
+          )
+          .all(reading.uuid, reading.sha256) as {
+          page_index: number;
+          text: string;
+          margins: string | null;
+          engine: string;
+          model: string | null;
+          created_at: string;
+        }[];
+        if (trRows.length > 0) {
+          const byIdx = new Map(trRows.map((tr) => [tr.page_index, tr]));
+          for (const p of extracted.pages) {
+            const tr = byIdx.get(p.index);
+            if (!tr) continue;
+            p.text = tr.text;
+            p.paragraphs = tr.text
+              .split(/\n{2,}/)
+              .map((s) => s.trim())
+              .filter(Boolean);
+            if (tr.margins) {
+              try {
+                const parsedMargins = JSON.parse(tr.margins);
+                if (Array.isArray(parsedMargins)) p.margins = parsedMargins.map(String);
+              } catch {
+                /* ignore malformed margins */
+              }
+            }
+          }
+          transcriptionMeta = {
+            engine: trRows[0].engine,
+            model: trRows[0].model,
+            pages: trRows.length,
+            created_at: trRows[0].created_at,
+          };
+        }
+
         const sources: LabelPage[] = extracted.pages.map((p) => ({
           page_index: p.index,
           label: p.label,
@@ -360,8 +402,34 @@ export async function indexReadings(
         labelSource = decision.source;
         numbering = numberingOf(decision);
         labels = decision.labels;
-        const q = textQuality(sources);
-        if (q.dropped_ligatures.length || q.unreadable_chars > 0) qualityJson = JSON.stringify(q);
+
+        const textCharsPdf = extracted.pages.reduce((acc, p) => acc + p.text.trim().length, 0);
+        if (textCharsPdf > 0) {
+          const q = textQuality(sources);
+          const hasLocalOcr = Boolean(
+            data
+              .prepare("SELECT 1 FROM changes WHERE reading_uuid = ? AND kind = 'reading_ocr' LIMIT 1")
+              .get(reading.uuid),
+          );
+          const health = analyzeTextHealth(
+            extracted.pages.map((p, i) => ({ page_index: p.index, label: labels[i] ?? null, text: p.text })),
+            {
+              pdfQuality: q,
+              pdfMetadata: pdfMeta,
+              transcription: transcriptionMeta,
+              hasLocalOcrHistory: hasLocalOcr,
+            },
+          );
+          qualityJson = JSON.stringify(health);
+        }
+      } else {
+        const textCharsNonPdf = extracted.pages.reduce((acc, p) => acc + p.text.trim().length, 0);
+        if (textCharsNonPdf > 0) {
+          const health = analyzeTextHealth(
+            extracted.pages.map((p) => ({ page_index: p.index, label: null, text: p.text })),
+          );
+          qualityJson = JSON.stringify(health);
+        }
       }
 
       const textChars = extracted.pages.reduce((acc, p) => acc + p.text.trim().length, 0);

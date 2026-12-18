@@ -73,7 +73,7 @@ export function makePdf(pages: string[][], options: { firstFolio?: number; head?
     const page = doc.addPage([0, 0, 612, 792], 0, resources, ops.join("\n"));
     doc.insertPage(-1, page);
   });
-  return doc.saveToBuffer("").asUint8Array();
+  return doc.saveToBuffer("").asUint8Array().slice();
 }
 
 /** Generates a real DOCX or EPUB via local Pandoc for end-to-end extractor testing. */
