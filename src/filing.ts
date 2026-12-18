@@ -52,6 +52,7 @@ export interface WorklistReadingEntry {
   venue: string | null;
   item_type: string;
   format: string;
+  index_status: string;
   coverage: string;
   excerpt_range: string | null;
   source_kind: string;
@@ -73,6 +74,12 @@ export function intakeWorklist(
   const limit = Math.max(1, Math.min(200, params.limit ?? 50));
   const active = s.data.prepare("SELECT * FROM readings WHERE status = 'active' ORDER BY created_at DESC").all() as ReadingRow[];
   const intakeRows = s.data.prepare("SELECT * FROM intake").all() as IntakeRow[];
+  const fileStatusByUuid = new Map(
+    (s.index.prepare("SELECT reading_uuid, status FROM files").all() as { reading_uuid: string; status: string }[]).map((f) => [
+      f.reading_uuid.toLowerCase(),
+      f.status,
+    ]),
+  );
 
   const filingByIdent = new Map<string, IntakeRow>();
   const reviewByUuid = new Set<string>();
@@ -148,6 +155,7 @@ export function intakeWorklist(
       venue: eff.venue,
       item_type: eff.itemType,
       format: r.format,
+      index_status: fileStatusByUuid.get(r.uuid.toLowerCase()) ?? "unindexed",
       coverage: r.coverage,
       excerpt_range: r.excerpt_range,
       source_kind: r.source_kind,

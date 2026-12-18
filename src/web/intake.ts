@@ -154,6 +154,7 @@ function renderIntakePage(stores: Stores, actor: string, notice?: string | null,
         <td>
           <a href="/admin/readings/${encodeURIComponent(r.uuid)}"><strong>${esc(r.title)}</strong></a>
           ${r.needs_review ? ` ${badge("review", "warn")}` : ""}
+          ${r.index_status === "no_text" ? ` ${badge("no text", "warn")}` : r.index_status === "failed" || r.index_status === "missing" ? ` ${badge(r.index_status, "bad")}` : ""}
           <div class="note">
             ${esc(r.authors || "No author")}${r.year ? ` (${r.year})` : ""}${r.venue ? ` · ${esc(r.venue)}` : ""}
             · <code>${esc(r.format)}</code> · <code>${esc(r.item_type)}</code> · <code>${esc(r.source_kind)}</code>

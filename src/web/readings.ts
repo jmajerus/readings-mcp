@@ -13,7 +13,7 @@ import {
   now,
   recordChange,
 } from "../db.js";
-import { parseAuthorName } from "../extract/types.js";
+import { extractYear, formatAuthorsForInput, parseAuthorName, splitAuthorsInput } from "../extract/types.js";
 import { filingIdent } from "../filing.js";
 import { isExcludedByZoteroTag } from "../public/snapshot.js";
 import {
@@ -90,6 +90,7 @@ function renderReadingsList(stores: Stores, url: URL, actor: string): string {
   const coverage = url.searchParams.get("coverage")?.trim() ?? "";
   const linked = url.searchParams.get("linked")?.trim() ?? "";
   const labelSource = url.searchParams.get("label_source")?.trim() ?? "";
+  const indexStatus = url.searchParams.get("index_status")?.trim() ?? "";
   const yearParam = url.searchParams.get("year")?.trim() ?? "";
   const pageNum = Math.max(1, Number(url.searchParams.get("page") ?? "1") || 1);
   const perPage = 50;
@@ -135,6 +136,7 @@ function renderReadingsList(stores: Stores, url: URL, actor: string): string {
       if (linked === "filed" && eff.links.length === 0) return false;
       if (linked === "unfiled" && eff.links.length > 0) return false;
       if (labelSource && (file?.label_source ?? "none") !== labelSource) return false;
+      if (indexStatus && (file?.status ?? "unindexed") !== indexStatus) return false;
       if (yearParam && String(eff.year ?? "") !== yearParam) return false;
       if (q) {
         const ql = q.toLowerCase();
@@ -180,12 +182,16 @@ function renderReadingsList(stores: Stores, url: URL, actor: string): string {
       ${option("", "All label sources", labelSource)}
       ${["pinned", "pdf", "inferred", "zotero_pages", "file", "unpaginated", "none"].map((s) => option(s, s, labelSource)).join("")}
     </select>
+    <select name="index_status">
+      ${option("", "All index states", indexStatus)}
+      ${["indexed", "no_text", "failed", "missing", "unindexed"].map((s) => option(s, s, indexStatus)).join("")}
+    </select>
     <select name="year">
       ${option("", "All years", yearParam)}
       ${[...allYears].sort((a, b) => b - a).map((y) => option(String(y), String(y), yearParam)).join("")}
     </select>
     <button type="submit" class="primary">Filter</button>
-    ${q || fmt || itemType || venue || coverage || linked || labelSource || yearParam ? `<a href="/admin/readings">Reset</a>` : ""}
+    ${q || fmt || itemType || venue || coverage || linked || labelSource || indexStatus || yearParam ? `<a href="/admin/readings">Reset</a>` : ""}
   </form>`;
 
   const tableRows = slice.length
@@ -202,7 +208,7 @@ function renderReadingsList(stores: Stores, url: URL, actor: string): string {
             <td class="num">${file?.page_count !== null && file?.page_count !== undefined ? num(file.page_count) : "—"}<div class="note">${esc(file?.page_kind ?? "")}</div></td>
             <td>${file?.label_source ? badge(file.label_source) : badge(file?.status ?? "unindexed", "warn")}</td>
             <td>${eff.links.length ? eff.links.map((l) => `${badge(l.relation === "excerpt_of" ? "excerpt_of" : "filed", "good")} <code>${esc(l.zotero_key)}</code>`).join("<br>") : badge("unfiled", "warn")}</td>
-            <td>${readable ? `<a href="/admin/readings/${encodeURIComponent(r.uuid)}/read">Read</a>` : `<span class="note">${esc(file?.status ?? "unindexed")}</span>`}</td>
+            <td>${readable ? `<a href="/admin/readings/${encodeURIComponent(r.uuid)}/read">Read</a>` : file?.status === "no_text" ? badge("no text", "warn") : file?.status === "failed" || file?.status === "missing" ? badge(file.status, "bad") : `<span class="note">${esc(file?.status ?? "unindexed")}</span>`}</td>
           </tr>`;
         })
         .join("")
@@ -269,7 +275,7 @@ function renderReadingDetail(stores: Stores, uuid: string, url: URL, actor: stri
     .join("")}</datalist>`;
 
   const localAuthors = JSON.parse(r.authors || "[]") as { family?: string; given?: string; literal?: string }[];
-  const authorsText = formatAuthorsDisplay(localAuthors);
+  const authorsText = formatAuthorsForInput(localAuthors);
 
   const outlineRows = stores.index
     .prepare("SELECT level, title, start_page FROM outline WHERE reading_uuid = ? ORDER BY ord LIMIT 80")
@@ -304,12 +310,31 @@ function renderReadingDetail(stores: Stores, uuid: string, url: URL, actor: stri
       ? `${stores.config.public.url}/readings/${encodeURIComponent(r.uuid)}`
       : null;
 
+  const noTextNotice =
+    file?.status === "no_text"
+      ? r.format === "pdf"
+        ? `<div class="banner warn">
+            <strong>No embedded text layer (scanned images only).</strong>
+            This PDF cannot be searched, quoted, opened in the Reader, or included in <code>holdings-mcp</code>'s indexed feed until it has OCR text.
+            ${
+              stores.config.paperless
+                ? `Send it through Paperless-ngx (tagged <code>${esc(stores.config.paperless.tag)}</code>) to produce an OCR PDF/A automatically, or run <code>ocrmypdf</code> locally, upload the OCR copy, and archive this one.`
+                : `Run <code>ocrmypdf</code> locally, upload the OCR copy, and archive this one.`
+            }
+          </div>`
+        : `<div class="banner warn">
+            <strong>No extractable text found.</strong>
+            This <code>${esc(r.format.toUpperCase())}</code> file yielded no body text during extraction, so it cannot be searched, quoted, opened in the Reader, or included in <code>holdings-mcp</code>'s indexed feed. Check the source file, upload a complete copy, and archive this one.
+          </div>`
+      : "";
+
   const body = `<p class="sub"><a href="/admin/readings">← Readings</a></p>
     <h1>${esc(eff.title)}</h1>
     <p class="sub">
       ${esc(formatAuthorsDisplay(eff.authors) || "No authors")}${eff.year ? ` · ${eff.year}` : ""}${eff.venue ? ` · ${esc(eff.venue)}` : ""}
       · <code>${esc(eff.key)}</code>
     </p>
+    ${noTextNotice}
     <div class="actions">
       ${readable ? `<a class="button primary" href="/admin/readings/${encodeURIComponent(r.uuid)}/read">Open in Reader</a>` : ""}
       ${eff.links.map((l) => `<a class="button" href="${esc(zoteroSelectUrl(stores, l.zotero_key))}">Show ${esc(l.zotero_key)} in Zotero</a>`).join("")}
@@ -326,7 +351,7 @@ function renderReadingDetail(stores: Stores, uuid: string, url: URL, actor: stri
           <input id="f-title" type="text" name="title" value="${esc(r.title)}" required>
 
           <label for="f-authors">Authors</label>
-          <input id="f-authors" type="text" name="authors" value="${esc(authorsText)}" placeholder="Jane Doe; John Smith">
+          <input id="f-authors" type="text" name="authors" value="${esc(authorsText)}" placeholder="Jane Doe; {Organization Name}">
 
           <label for="f-date">Date</label>
           <input id="f-date" type="text" name="date" value="${esc(r.date ?? "")}" placeholder="YYYY-MM-DD or YYYY">
@@ -705,14 +730,11 @@ export async function handleReadingsRoute(
         const resolved = resolveReading(stores, uuid);
         const title = form.get("title")?.trim();
         if (!title) throw new ToolError("Title is required.");
-        const rawAuthors = (form.get("authors") ?? "")
-          .split(/[;\n]+/)
-          .map((s) => s.trim())
-          .filter(Boolean);
+        const rawAuthors = splitAuthorsInput(form.get("authors") ?? "");
         const authors = rawAuthors.map(parseAuthorName).filter((a): a is NonNullable<typeof a> => a !== null);
         const date = form.get("date")?.trim() || null;
         const yearStr = form.get("year")?.trim() ?? "";
-        const year = yearStr ? Number(yearStr) : null;
+        const year = yearStr ? Number(yearStr) : extractYear(date);
         if (year !== null && (!Number.isInteger(year) || year < 1000 || year > 2100)) {
           throw new ToolError(`Invalid year: ${yearStr}`);
         }
