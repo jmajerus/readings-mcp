@@ -1,11 +1,13 @@
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import http, { type IncomingMessage, type ServerResponse } from "node:http";
 import { dirname, join } from "node:path";
+import Database from "better-sqlite3";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { anchorChanges, deleteAnchor, itemsFeed, storeAnchor, verifyPassage, type ApiAnswer } from "./anchors.js";
 import { AccessError, authorizeRequest, requestAccessConfig, type RequestAccessConfig } from "./http-access.js";
 import { SERVER_VERSION, createMcpServer } from "./mcp.js";
+import { renderPublic } from "./public/site.js";
 import { type Stores, ToolError, cslAnswer, readingsFeed, readingsStatus } from "./readings.js";
 import { refresh } from "./refresh.js";
 import { handleIntakeRoute } from "./web/intake.js";
@@ -235,6 +237,100 @@ export function createHttpServer(
       if (!res.headersSent) sendJson(res, 500, { error: message });
     }
   });
+}
+
+/**
+ * Dedicated public catalogue HTTP listener (default port 8001, `READINGS_PUBLIC=catalogue`).
+ * Reads ONLY the filtered `public.db` snapshot and exposes zero `/admin`, `/mcp`, `/api/*`
+ * (other than `/api/public/citekeys`), or `/health` routes. Re-opens `public.db` read-only
+ * automatically whenever `publishSnapshot()` atomically replaces the file.
+ */
+export function createPublicServer(publicDbPath: string): http.Server {
+  let db: Database.Database | null = null;
+  let dbKey = "";
+
+  const openSnapshot = (): Database.Database | null => {
+    if (!existsSync(publicDbPath)) {
+      if (db) {
+        try { db.close(); } catch { /* ignore */ }
+        db = null;
+        dbKey = "";
+      }
+      return null;
+    }
+    try {
+      const st = statSync(publicDbPath);
+      const key = `${st.ino}:${st.mtimeMs}:${st.size}`;
+      if (db && key === dbKey) return db;
+      if (db) {
+        try { db.close(); } catch { /* ignore */ }
+        db = null;
+        dbKey = "";
+      }
+      db = new Database(publicDbPath, { readonly: true });
+      dbKey = key;
+      return db;
+    } catch {
+      return null;
+    }
+  };
+
+  const server = http.createServer((req, res) => {
+    const method = (req.method ?? "GET").toUpperCase();
+    if (method !== "GET" && method !== "HEAD") {
+      res.writeHead(405, { allow: "GET, HEAD", "content-type": "text/plain; charset=utf-8" });
+      res.end("Method not allowed");
+      return;
+    }
+    const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
+    const answer = renderPublic(openSnapshot(), url);
+    if (!answer) {
+      res.writeHead(404, { "content-type": "text/plain; charset=utf-8" });
+      res.end(method === "HEAD" ? undefined : "Not found");
+      return;
+    }
+
+    const headers: Record<string, string> = {
+      "content-type": answer.type,
+      "cache-control": answer.headers?.["cache-control"] ?? "public, max-age=300",
+      ...(answer.headers ?? {}),
+      ...(answer.etag ? { etag: answer.etag } : {}),
+    };
+
+    if (answer.status === 200 && answer.etag) {
+      const inm = req.headers["if-none-match"];
+      const matched =
+        typeof inm === "string" &&
+        inm
+          .split(",")
+          .map((s) => s.trim())
+          .some((tag) => tag === "*" || tag === answer.etag || tag.replace(/^W\//, "") === answer.etag);
+      if (matched) {
+        const headers304: Record<string, string> = {
+          etag: answer.etag,
+          "cache-control": headers["cache-control"],
+          ...(answer.headers?.["access-control-allow-origin"]
+            ? { "access-control-allow-origin": answer.headers["access-control-allow-origin"] }
+            : {}),
+        };
+        res.writeHead(304, headers304);
+        res.end();
+        return;
+      }
+    }
+
+    res.writeHead(answer.status, headers);
+    res.end(method === "HEAD" ? undefined : answer.body);
+  });
+
+  server.on("close", () => {
+    if (db) {
+      try { db.close(); } catch { /* ignore */ }
+      db = null;
+      dbKey = "";
+    }
+  });
+  return server;
 }
 
 export async function serveStdio(stores: Stores): Promise<void> {

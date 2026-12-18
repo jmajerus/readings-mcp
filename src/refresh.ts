@@ -1,6 +1,7 @@
 import { now } from "./db.js";
 import { indexReadings, type IndexSummary } from "./indexer.js";
 import { pollPaperless, type PaperlessPollSummary } from "./paperless.js";
+import { publishSnapshot } from "./public/snapshot.js";
 import type { Stores } from "./readings.js";
 import { scanUploads, type UploadScanSummary } from "./uploads.js";
 import { syncZoteroMirror, type ZoteroSyncSummary } from "./zotero.js";
@@ -101,6 +102,15 @@ export async function refresh(
     logs.push(
       `index: total=${index.total}, indexed=${index.indexed}, skipped=${index.skipped}, relabeled=${index.relabeled}, pruned=${index.pruned}, errors=${index.errors.length}`,
     );
+
+    if (stores.config.public) {
+      try {
+        const pub = await publishSnapshot(stores, stores.config.public, (line) => logs.push(line));
+        logs.push(`public: readings=${pub.readings}, changed=${pub.changed}, link_errors=${pub.link_errors.length}`);
+      } catch (err) {
+        logs.push(`public: error (${err instanceof Error ? err.message : String(err)})`);
+      }
+    }
 
     const finishedAt = now();
     const ms = Date.now() - t0;

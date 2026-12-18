@@ -305,6 +305,12 @@ function renderHealthPage(stores: Stores, actor: string): string {
               : `<code>off</code>`
           }</dd>
           <dt>Staging collection</dt><dd><code>${esc(cfg.stagingCollection)}</code></dd>
+          <dt>Public catalogue</dt><dd>${
+            cfg.public
+              ? `<code>${esc(cfg.public.url || "catalogue")}</code> (port ${cfg.public.port ?? "off"}, ${esc(cfg.public.file)})`
+              : `<code>off</code>`
+          }</dd>
+          <dt>Public archive URL</dt><dd><code>${esc(cfg.archiveUrl ?? "off")}</code></dd>
           <dt>Deployed</dt><dd>${deployed ? `<code>${esc(deployed.branch)}</code> @ <code>${esc(String(deployed.commit ?? "").slice(0, 10))}</code> (${esc(deployed.at)})` : "local dev"}</dd>
         </dl>
       </section>

@@ -48,6 +48,9 @@ export interface ReadingRow {
   bytes: number;
   source_kind: SourceKind;
   source_ref: string | null;
+  public_exclude: number;
+  public_archive: number;
+  rights_note: string | null;
   created_by: string | null;
   created_at: string;
   updated_at: string;
@@ -263,6 +266,9 @@ CREATE TABLE IF NOT EXISTS readings (
   bytes INTEGER NOT NULL,
   source_kind TEXT NOT NULL CHECK (source_kind IN ('upload', 'url', 'paperless', 'cli')),
   source_ref TEXT,
+  public_exclude INTEGER NOT NULL DEFAULT 0,
+  public_archive INTEGER NOT NULL DEFAULT 0,
+  rights_note TEXT,
   created_by TEXT,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
@@ -378,8 +384,13 @@ CREATE INDEX IF NOT EXISTS changes_at ON changes (at);
 
 const ADDED: Record<string, [table: string, column: string, type: string][]> = {
   index: [],
-  // Stage 5: the paragraph a quote ends in, so quote-mcp can cite "para. 4–5" and keep following the anchor.
-  data: [["anchors", "end_para_num", "INTEGER"]],
+  // Stage 5+: end_para_num for multi-paragraph anchors; public catalogue exclusion and public-domain archive opt-in.
+  data: [
+    ["anchors", "end_para_num", "INTEGER"],
+    ["readings", "public_exclude", "INTEGER NOT NULL DEFAULT 0"],
+    ["readings", "public_archive", "INTEGER NOT NULL DEFAULT 0"],
+    ["readings", "rights_note", "TEXT"],
+  ],
 };
 
 function open(path: string, schema: string, version: number, added: [string, string, string][] = []): DB {
