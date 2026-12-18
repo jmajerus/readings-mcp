@@ -48,6 +48,7 @@ function renderOverview(stores: Stores, url: URL, actor: string): string {
   const wl = intakeWorklist(stores, { limit: 1 });
   const excerpts = Number(stores.data.prepare("SELECT COUNT(*) FROM readings WHERE status = 'active' AND coverage = 'excerpt'").pluck().get());
   const indexed = st.by_index_status.indexed ?? 0;
+  const noText = st.by_index_status.no_text ?? 0;
 
   const kvRows = (obj: Record<string, number>) => {
     const entries = Object.entries(obj).sort((a, b) => b[1] - a[1]);
@@ -95,6 +96,7 @@ function renderOverview(stores: Stores, url: URL, actor: string): string {
         <div class="big">${num(st.readings)}</div>
         <div class="rows">
           <div><span>Searchable</span><strong>${num(indexed)}</strong></div>
+          ${noText > 0 ? `<div><span>No text (needs OCR)</span><strong><a href="/admin/readings?index_status=no_text">${num(noText)}</a></strong></div>` : ""}
           <div><span>Excerpts</span><strong>${num(excerpts)}</strong></div>
         </div>
       </div>

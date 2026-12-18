@@ -3,8 +3,9 @@ import { afterAll, describe, expect, it } from "vitest";
 import { anchorChanges, storeAnchor, verifyPassage } from "../src/anchors.js";
 import { keysTaken } from "../src/citekeys.js";
 import { now } from "../src/db.js";
+import { formatAuthorsForInput, parseAuthorName } from "../src/extract/types.js";
 import { ingestFile } from "../src/files.js";
-import { fileReading, filingIdent } from "../src/filing.js";
+import { fileReading, filingIdent, intakeWorklist } from "../src/filing.js";
 import { indexReadings } from "../src/indexer.js";
 import { stopPdfWorkers } from "../src/pdf.js";
 import { readingsStatus, resolveReading } from "../src/readings.js";
@@ -453,6 +454,129 @@ Granite anchorages resist horizontal pull for centuries.
       const quotesHtml = await (await fetch(`${baseUrl}/admin/quotes`)).text();
       expect(quotesHtml).toContain("1 orphaned");
       expect(quotesHtml).toContain(">orphaned<");
+    } finally {
+      await new Promise<void>((r) => srv.close(() => r()));
+      env.cleanup();
+    }
+  });
+
+  it("parses institutional authors, round-trips explicit {literal} authors in admin UI, and infers year from date", async () => {
+    expect(parseAuthorName("Native American Rights Fund")).toEqual({ literal: "Native American Rights Fund" });
+    expect(parseAuthorName("The New York Times")).toEqual({ literal: "The New York Times" });
+    expect(parseAuthorName("{Amnesty International}")).toEqual({ literal: "Amnesty International" });
+    expect(parseAuthorName('"World Bank, Development Research Group"')).toEqual({ literal: "World Bank, Development Research Group" });
+    expect(parseAuthorName("Theodor Adorno")).toEqual({ family: "Adorno", given: "Theodor" });
+
+    expect(formatAuthorsForInput([{ literal: "Native American Rights Fund" }])).toBe("Native American Rights Fund");
+    expect(formatAuthorsForInput([{ literal: "Amnesty International" }])).toBe("{Amnesty International}");
+    expect(formatAuthorsForInput([{ literal: "World Bank, Development Research Group" }])).toBe("{World Bank, Development Research Group}");
+
+    const env = makeTestEnv();
+    const ing = ingestFile(env.stores.data, env.stores.config.filesDir, {
+      bytes: Buffer.from("---\ntitle: Peacemaking Protocols of the Haudenosaunee people\n---\n\nConsensus protocols.\n", "utf8"),
+      filename: "narf.md",
+      sourceKind: "cli",
+    });
+    await indexReadings(env.stores.data, env.stores.index, { filesDir: env.stores.config.filesDir });
+
+    const srv = createHttpServer(env.stores);
+    await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+    const baseUrl = `http://127.0.0.1:${(srv.address() as AddressInfo).port}`;
+    const headers = { origin: baseUrl, "content-type": "application/x-www-form-urlencoded" };
+
+    try {
+      // Save with institutional author and date only (blank year -> inferred 2016)
+      const save1 = await fetch(`${baseUrl}/admin/readings/${ing.uuid}/edit`, {
+        method: "POST",
+        redirect: "manual",
+        headers,
+        body: new URLSearchParams({
+          title: "Peacemaking Protocols of the Haudenosaunee people",
+          authors: "Native American Rights Fund",
+          date: "2016-04-01",
+          year: "",
+        }).toString(),
+      });
+      expect(save1.status).toBe(303);
+      const r1 = resolveReading(env.stores, ing.uuid);
+      expect(r1.effective.authors).toEqual([{ literal: "Native American Rights Fund" }]);
+      expect(r1.effective.year).toBe(2016);
+      expect(r1.effective.citekey).toBe("narf2016peacemaking");
+
+      // Explicit {Amnesty International} preserves literal status cleanly across edit display and re-save
+      const save2 = await fetch(`${baseUrl}/admin/readings/${ing.uuid}/edit`, {
+        method: "POST",
+        redirect: "manual",
+        headers,
+        body: new URLSearchParams({
+          title: "Peacemaking Protocols of the Haudenosaunee people",
+          authors: "{Amnesty International}",
+          date: "2016",
+          year: "2016",
+        }).toString(),
+      });
+      expect(save2.status).toBe(303);
+      expect(resolveReading(env.stores, ing.uuid).effective.authors).toEqual([{ literal: "Amnesty International" }]);
+
+      const detailHtml = await (await fetch(`${baseUrl}/admin/readings/${ing.uuid}`)).text();
+      expect(detailHtml).toContain('value="{Amnesty International}"');
+      expect(detailHtml).toContain("Amnesty International · 2016");
+    } finally {
+      await new Promise<void>((r) => srv.close(() => r()));
+      env.cleanup();
+    }
+  });
+
+  it("surfaces no_text PDFs with OCR guidance across overview, readings filter, detail page, and intake", async () => {
+    const env = makeTestEnv();
+    env.stores.config.paperless = {
+      url: "http://paperless-ngx.localdomain:8000",
+      token: "test-token",
+      tag: "reading",
+    };
+
+    const scanned = ingestFile(env.stores.data, env.stores.config.filesDir, {
+      bytes: makePdf([[""]]),
+      filename: "scanned-essay.pdf",
+      sourceKind: "upload",
+      title: "Scanned Book Chapter",
+    });
+    const textReading = ingestFile(env.stores.data, env.stores.config.filesDir, {
+      bytes: Buffer.from("---\ntitle: Searchable Essay\n---\n\nReadable prose.\n", "utf8"),
+      filename: "searchable.md",
+      sourceKind: "cli",
+    });
+    await indexReadings(env.stores.data, env.stores.index, { filesDir: env.stores.config.filesDir });
+
+    const scannedFile = env.stores.index.prepare("SELECT status FROM files WHERE reading_uuid = ?").pluck().get(scanned.uuid);
+    expect(scannedFile).toBe("no_text");
+
+    const wl = intakeWorklist(env.stores);
+    expect(wl.readings.find((r) => r.uuid === scanned.uuid)?.index_status).toBe("no_text");
+    expect(wl.readings.find((r) => r.uuid === textReading.uuid)?.index_status).toBe("indexed");
+
+    const srv = createHttpServer(env.stores);
+    await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+    const baseUrl = `http://127.0.0.1:${(srv.address() as AddressInfo).port}`;
+
+    try {
+      const overviewHtml = await (await fetch(`${baseUrl}/admin`)).text();
+      expect(overviewHtml).toContain("No text (needs OCR)");
+      expect(overviewHtml).toContain("/admin/readings?index_status=no_text");
+
+      const filteredHtml = await (await fetch(`${baseUrl}/admin/readings?index_status=no_text`)).text();
+      expect(filteredHtml).toContain("Scanned Book Chapter");
+      expect(filteredHtml).not.toContain("Searchable Essay");
+      expect(filteredHtml).toContain("no text");
+
+      const detailHtml = await (await fetch(`${baseUrl}/admin/readings/${scanned.uuid}`)).text();
+      expect(detailHtml).toContain("No embedded text layer");
+      expect(detailHtml).toContain("Paperless-ngx");
+      expect(detailHtml).toContain("<code>reading</code>");
+
+      const intakeHtml = await (await fetch(`${baseUrl}/admin/intake`)).text();
+      expect(intakeHtml).toContain("Scanned Book Chapter");
+      expect(intakeHtml).toContain("no text");
     } finally {
       await new Promise<void>((r) => srv.close(() => r()));
       env.cleanup();

@@ -66,6 +66,7 @@ code { font-size: 0.85rem; background: var(--code); padding: 1px 4px; border-rad
 .badge.bad { background: var(--danger-bg); color: var(--danger); border-color: transparent; }
 .banner { padding: 10px 14px; border-radius: 8px; margin-bottom: 16px; font-size: 0.92rem; }
 .banner.ok { background: var(--ok-bg); color: var(--ok); }
+.banner.warn { background: var(--warn-bg); color: var(--warn); }
 .banner.err { background: var(--danger-bg); color: var(--danger); }
 .filters { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 14px 0; }
 input[type=search], input[type=text], input[type=url], input[type=number], select, textarea {
