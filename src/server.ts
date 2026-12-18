@@ -129,7 +129,19 @@ export function createHttpServer(
           if (!key) return sendJson(res, 400, { error: "Missing ?reading= parameter." });
           try {
             const answer = await cslAnswer(stores, key);
-            return sendJson(res, 200, answer);
+            const inm = req.headers["if-none-match"];
+            const matched =
+              typeof inm === "string" &&
+              inm
+                .split(",")
+                .map((s) => s.trim())
+                .some((tag) => tag === "*" || tag === answer.etag || tag.replace(/^W\//, "") === answer.etag);
+            if (matched) {
+              res.writeHead(304, { etag: answer.etag, "cache-control": "no-cache" });
+              res.end();
+              return;
+            }
+            return sendJson(res, 200, answer.body, { etag: answer.etag, "cache-control": "no-cache" });
           } catch (err) {
             if (err instanceof ToolError && err.code === "not_found") {
               return sendJson(res, 404, { error: err.message });

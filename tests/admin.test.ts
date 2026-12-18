@@ -1,5 +1,6 @@
 import type { AddressInfo } from "node:net";
 import { afterAll, describe, expect, it } from "vitest";
+import { anchorChanges, storeAnchor, verifyPassage } from "../src/anchors.js";
 import { keysTaken } from "../src/citekeys.js";
 import { now } from "../src/db.js";
 import { ingestFile } from "../src/files.js";
@@ -410,6 +411,50 @@ Granite anchorages resist horizontal pull for centuries.
       expect(env.stores.index.prepare("SELECT COUNT(*) FROM pages WHERE reading_uuid = ?").pluck().get(pdfIng.uuid)).toBe(0);
       expect(env.stores.index.prepare("SELECT COUNT(*) FROM passages WHERE reading_uuid = ?").pluck().get(pdfIng.uuid)).toBe(0);
     } finally {
+      env.cleanup();
+    }
+  });
+
+  it("immediately orphans anchors and logs an orphaned anchor_change when a reading is archived", async () => {
+    const env = makeTestEnv();
+    const ing = ingestFile(env.stores.data, env.stores.config.filesDir, {
+      bytes: Buffer.from("---\ntitle: Archived Anchor Test\nauthor: Ada Lovelace\n---\n\nCivic institutions depend on shared trust.\n", "utf8"),
+      filename: "trust.md",
+      sourceKind: "cli",
+    });
+    await indexReadings(env.stores.data, env.stores.index, { filesDir: env.stores.config.filesDir });
+
+    const ver = verifyPassage(env.stores, { reading: ing.key, text: "Civic institutions depend on shared trust." });
+    expect(ver.status).toBe(200);
+    const stored = storeAnchor(env.stores, { quote_id: 77, anchor: (ver.body as { anchor: unknown }).anchor });
+    expect(stored.status).toBe(201);
+
+    const srv = createHttpServer(env.stores);
+    await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+    const { port } = srv.address() as AddressInfo;
+    const baseUrl = `http://127.0.0.1:${port}`;
+
+    try {
+      const archRes = await fetch(`${baseUrl}/admin/readings/${ing.uuid}/archive`, {
+        method: "POST",
+        redirect: "manual",
+        headers: { origin: baseUrl, "content-type": "application/x-www-form-urlencoded" },
+        body: "",
+      });
+      expect(archRes.status).toBe(303);
+
+      // Anchor is immediately orphaned without waiting for refresh()
+      const status = env.stores.data.prepare("SELECT status FROM anchors WHERE quote_id = 77").pluck().get();
+      expect(status).toBe("orphaned");
+
+      const changes = anchorChanges(env.stores, "0").body as { changes: { quote_id: number; kind: string; status: string | null }[] };
+      expect(changes.changes.some((c) => c.quote_id === 77 && c.kind === "orphaned" && c.status === "orphaned")).toBe(true);
+
+      const quotesHtml = await (await fetch(`${baseUrl}/admin/quotes`)).text();
+      expect(quotesHtml).toContain("1 orphaned");
+      expect(quotesHtml).toContain(">orphaned<");
+    } finally {
+      await new Promise<void>((r) => srv.close(() => r()));
       env.cleanup();
     }
   });

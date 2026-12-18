@@ -1177,11 +1177,14 @@ export function readingsFeed(stores: Stores) {
 export async function cslAnswer(stores: Stores, ref: string) {
   const { effective } = resolveReading(stores, ref);
   const { csl, source } = await resolveCsl(effective, stores.config.holdingsUrl, stores.fetchFn);
-  return {
+  const payload = {
     key: effective.key,
     citekey: effective.citekey,
     citekey_source: effective.citekeySource,
     csl_source: source,
     item: csl,
   };
+  const body = JSON.stringify(payload);
+  const etag = `"${createHash("sha256").update(body).digest("hex").slice(0, 32)}"`;
+  return { payload, body, etag };
 }
