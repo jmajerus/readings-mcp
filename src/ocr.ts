@@ -21,10 +21,13 @@ import { type Stores, ToolError, resolveReading } from "./readings.js";
 
 export interface OcrJobState {
   uuid: string;
+  engine: "ocrmypdf" | "gemini";
+  model?: string;
   status: "running" | "done" | "error";
   started_at: string;
   finished_at?: string;
   actor: string;
+  progress?: string;
   message?: string;
   public_error?: string;
   error?: string;
@@ -36,9 +39,35 @@ const MAX_TRACKED_JOBS = 100;
 const VALID_LANG = /^[a-z0-9][a-z0-9_+.-]*$/i;
 
 const availabilityCache = new Map<string, boolean>();
+const activeOps = new Map<string, string>();
 const jobs = new Map<string, OcrJobState>();
 const jobPromises = new Map<string, Promise<OcrJobState>>();
 let ocrQueue: Promise<void> = Promise.resolve();
+
+/** Returns the label of an in-flight exclusive operation (OCR, replacement, clear) for this reading, if any. */
+export function activeReadingOp(uuid: string): string | null {
+  return activeOps.get(uuid.toLowerCase()) ?? (jobs.get(uuid.toLowerCase())?.status === "running" ? "OCR" : null);
+}
+
+/**
+ * Synchronously acquires an exclusive per-reading operation lock covering OCR, Vision OCR,
+ * file replacement, and transcription clearing so none of those paths (nor archiving) can
+ * mutate `data.db` or `index.db` concurrently for the same reading.
+ */
+export function acquireReadingOp(uuid: string, label: string, busyCode = "op_in_flight"): () => void {
+  const key = uuid.toLowerCase();
+  const existing = activeReadingOp(key);
+  if (existing) {
+    throw new ToolError(`Cannot start ${label} while ${existing} is currently in progress for this reading; wait for it to finish first.`, busyCode);
+  }
+  activeOps.set(key, label);
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    if (activeOps.get(key) === label) activeOps.delete(key);
+  };
+}
 
 /** Probes whether the configured `ocrmypdf` binary is executable (cached per path). */
 export function isOcrAvailable(ocrPath: string | null | undefined): boolean {
@@ -58,6 +87,7 @@ export function isOcrAvailable(ocrPath: string | null | undefined): boolean {
 
 export function resetOcrStateForTests(): void {
   availabilityCache.clear();
+  activeOps.clear();
   jobs.clear();
   jobPromises.clear();
   ocrQueue = Promise.resolve();
@@ -96,7 +126,7 @@ async function sha256File(filePath: string): Promise<string> {
 
 function runOcrCommand(ocrPath: string, lang: string, inputPath: string, outputPath: string): Promise<void> {
   return new Promise((resolveRun, rejectRun) => {
-    const args = ["--skip-text", "--output-type", "pdfa", "-l", lang, "--jobs", "2", resolve(inputPath), resolve(outputPath)];
+    const args = ["--skip-text", "--deskew", "--output-type", "pdfa", "-l", lang, "--jobs", "2", resolve(inputPath), resolve(outputPath)];
     const child = spawn(ocrPath, args, { stdio: ["ignore", "pipe", "pipe"] });
     let stderr = "";
     let timedOut = false;
@@ -267,6 +297,46 @@ async function executeOcrJob(
 }
 
 /**
+ * Shared sequential job queue and per-reading lock used by both local `ocrmypdf` and
+ * frontier Gemini Vision OCR so only one OCR job runs at a time and archive/replace guards
+ * cover both engines uniformly.
+ */
+export function queueOcrJob(
+  uuid: string,
+  meta: { engine: "ocrmypdf" | "gemini"; model?: string; actor: string; progress?: string },
+  runner: (job: OcrJobState) => Promise<OcrJobState>,
+): OcrJobState {
+  const key = uuid.toLowerCase();
+  const release = acquireReadingOp(key, "OCR", "ocr_in_flight");
+
+  const job: OcrJobState = {
+    uuid,
+    engine: meta.engine,
+    ...(meta.model ? { model: meta.model } : {}),
+    status: "running",
+    started_at: now(),
+    actor: meta.actor,
+    ...(meta.progress ? { progress: meta.progress } : {}),
+  };
+  jobs.set(key, job);
+
+  const runPromise = ocrQueue.then(async () => {
+    try {
+      return await runner(job);
+    } finally {
+      release();
+      pruneOldJobs();
+    }
+  });
+  jobPromises.set(key, runPromise);
+  ocrQueue = runPromise.then(
+    () => undefined,
+    () => undefined,
+  );
+  return job;
+}
+
+/**
  * Validates preconditions and queues an in-place `ocrmypdf` job for an active PDF reading.
  * Returns immediately with `{ status: "running", ... }` while OCR runs sequentially in the background.
  */
@@ -302,24 +372,7 @@ export function startReadingOcr(stores: Stores, ref: string, actor: string): Ocr
     throw new ToolError("Stored PDF file is missing on disk.", "missing_file");
   }
 
-  const key = r.uuid.toLowerCase();
-  if (jobs.get(key)?.status === "running") {
-    throw new ToolError("OCR is already running for this reading.", "ocr_in_flight");
-  }
-
-  const job: OcrJobState = {
-    uuid: r.uuid,
-    status: "running",
-    started_at: now(),
-    actor,
-  };
-  jobs.set(key, job);
-
-  const runPromise = ocrQueue.then(() => executeOcrJob(stores, r.uuid, r.sha256, inputPath, ocrPath, ocrLang, actor, job));
-  jobPromises.set(key, runPromise);
-  ocrQueue = runPromise.then(
-    () => undefined,
-    () => undefined,
+  return queueOcrJob(r.uuid, { engine: "ocrmypdf", actor }, (job) =>
+    executeOcrJob(stores, r.uuid, r.sha256, inputPath, ocrPath, ocrLang, actor, job),
   );
-  return job;
 }

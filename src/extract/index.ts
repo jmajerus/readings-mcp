@@ -10,9 +10,10 @@ import type { ExtractedReading } from "./types.js";
 
 /**
  * Combines @jmajerus/pdf-text's version with readings-mcp's own PDF version: 1 the frontmatter
- * metadata parser, 2 outline titles that are file names dropped.
+ * metadata parser, 2 outline titles that are file names dropped, 3 OCR text-health quality and
+ * canonical page_transcriptions overlay.
  */
-export const PDF_EXTRACTOR_VERSION = BASE_PDF_EXTRACTOR_VERSION * 100 + 2;
+export const PDF_EXTRACTOR_VERSION = BASE_PDF_EXTRACTOR_VERSION * 100 + 3;
 
 export type { ExtractedBlock, ExtractedMetadata, ExtractedOutline, ExtractedReading } from "./types.js";
 

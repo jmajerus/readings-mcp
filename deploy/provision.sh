@@ -14,9 +14,9 @@ if ! command -v node >/dev/null || [ "$(node -p 'process.versions.node.split("."
   apt-get install -y -q nodejs
 fi
 
-# better-sqlite3 compiles native bindings; pandoc >= 3.1 extracts DOCX & EPUB (--sandbox); ocrmypdf OCRs image-only PDFs.
+# better-sqlite3 compiles native bindings; pandoc >= 3.1 extracts DOCX & EPUB (--sandbox); ocrmypdf OCRs image-only PDFs; wamerican provides /usr/share/dict/words for OCR quality checks.
 apt-get update -q
-apt-get install -y -q curl build-essential python3 pandoc ocrmypdf tesseract-ocr-eng
+apt-get install -y -q curl build-essential python3 pandoc ocrmypdf tesseract-ocr-eng wamerican
 
 # Ensure pandoc >= 3.1 (Debian 12 ships 2.17; Ubuntu 24.04 ships 3.1.3).
 pandoc_ok() {

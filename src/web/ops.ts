@@ -4,6 +4,7 @@ import { dirname, join } from "node:path";
 import { intakeWorklist } from "../filing.js";
 import { SERVER_VERSION } from "../mcp.js";
 import { isOcrAvailable } from "../ocr.js";
+import { parseQualityReport } from "../quality.js";
 import { type Stores, readingsStatus } from "../readings.js";
 import { refresh } from "../refresh.js";
 import {
@@ -50,6 +51,14 @@ function renderOverview(stores: Stores, url: URL, actor: string): string {
   const excerpts = Number(stores.data.prepare("SELECT COUNT(*) FROM readings WHERE status = 'active' AND coverage = 'excerpt'").pluck().get());
   const indexed = st.by_index_status.indexed ?? 0;
   const noText = st.by_index_status.no_text ?? 0;
+  const qualityRows = stores.index.prepare("SELECT quality FROM files WHERE status = 'indexed' AND quality IS NOT NULL").pluck().all() as string[];
+  let noisyCount = 0;
+  let fairCount = 0;
+  for (const raw of qualityRows) {
+    const q = parseQualityReport(raw);
+    if (q?.rating === "noisy") noisyCount += 1;
+    else if (q?.rating === "fair") fairCount += 1;
+  }
 
   const kvRows = (obj: Record<string, number>) => {
     const entries = Object.entries(obj).sort((a, b) => b[1] - a[1]);
@@ -98,6 +107,8 @@ function renderOverview(stores: Stores, url: URL, actor: string): string {
         <div class="rows">
           <div><span>Searchable</span><strong>${num(indexed)}</strong></div>
           ${noText > 0 ? `<div><span>No text</span><strong><a href="/admin/readings?index_status=no_text">${num(noText)}</a></strong></div>` : ""}
+          ${noisyCount > 0 ? `<div><span>Noisy text</span><strong><a href="/admin/readings?quality=noisy">${num(noisyCount)}</a></strong></div>` : ""}
+          ${fairCount > 0 ? `<div><span>Fair text</span><strong><a href="/admin/readings?quality=fair">${num(fairCount)}</a></strong></div>` : ""}
           <div><span>Excerpts</span><strong>${num(excerpts)}</strong></div>
         </div>
       </div>
@@ -289,6 +300,11 @@ function renderHealthPage(stores: Stores, actor: string): string {
           <dt>Local OCR</dt><dd>${
             cfg.ocrPath
               ? `<code>${esc(cfg.ocrPath)}</code> (lang: <code>${esc(cfg.ocrLang)}</code>) ${isOcrAvailable(cfg.ocrPath) ? badge("available", "good") : badge("not installed", "warn")}`
+              : `<code>off</code>`
+          }</dd>
+          <dt>Gemini Vision OCR</dt><dd>${
+            cfg.gemini
+              ? `<code>${esc(cfg.gemini.model)}</code> ${badge("configured", "good")}`
               : `<code>off</code>`
           }</dd>
         </dl>
