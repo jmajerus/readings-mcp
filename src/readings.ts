@@ -23,6 +23,7 @@ import { readStoredFile } from "./files.js";
 import { reanchorAnchors } from "./anchors.js";
 import { relabelReading } from "./indexer.js";
 import { paperlessStatus } from "./paperless.js";
+import { tellQuotes } from "./quoteMcp.js";
 import { syncZoteroMirror } from "./zotero.js";
 import { type CslLocator, citeLocator, locatorText } from "./locators.js";
 import { renderPdfPage } from "./pdf.js";
@@ -1004,6 +1005,7 @@ async function refreshForFiling(stores: Stores, deadlineMs = 45_000): Promise<{ 
     } catch (err) {
       notes.push(`the Zotero mirror sync failed (${(err as Error).message})`);
     }
+    tellQuotes(stores);
     return false;
   })();
   let timer: NodeJS.Timeout | undefined;
@@ -1066,8 +1068,8 @@ export function filingState(stores: Stores, ref: string, refresh: { notes: strin
 
 /**
  * pin_citekey as the commit point of filing a reading: records the pin and link (pinCitekey), then, when a citekey
- * or Zotero item was given, refreshes the Zotero mirror through holdings-mcp and answers with the match. A failed
- * or slow refresh never undoes the pin.
+ * or Zotero item was given, refreshes the Zotero mirror through holdings-mcp, tells quote-mcp, and answers with the
+ * match. A failed or slow refresh never undoes the pin.
  */
 export async function commitPin(stores: Stores, params: Parameters<typeof pinCitekey>[1], deadlineMs?: number) {
   const pinned = pinCitekey(stores, params);

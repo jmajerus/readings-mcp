@@ -14,17 +14,33 @@ interface LocalAnchor { quote_id: number; reading_uuid: string; start_page: numb
 
 export class QuoteMcpError extends Error {}
 
-async function call(base: string, method: "GET" | "POST", path: string, body?: unknown, fetchFn: typeof fetch = fetch): Promise<{ status: number; body: Record<string, unknown> }> {
+async function call(base: string, method: "GET" | "POST", path: string, body?: unknown, fetchFn: typeof fetch = fetch, timeoutMs = 15_000): Promise<{ status: number; body: Record<string, unknown> }> {
   let res: Response;
   try {
     res = await fetchFn(base + path, {
-      method, signal: AbortSignal.timeout(15_000),
+      method, signal: AbortSignal.timeout(timeoutMs),
       ...(body === undefined ? {} : { headers: { "content-type": "application/json" }, body: JSON.stringify(body) }),
     });
   } catch (error) {
     throw new QuoteMcpError(`quote-mcp can't be reached (${(error as Error).message}).`);
   }
   return { status: res.status, body: (await res.json().catch(() => ({}))) as Record<string, unknown> };
+}
+
+/**
+ * Tells quote-mcp a reading was filed in Zotero, or linked to an item there, by asking it to refresh: the reading's
+ * quotes then move to the Zotero item's work now, rather than at quote-mcp's next import (every 30 minutes). Nothing
+ * waits for it, and a failure is only logged, since that import does the same later.
+ */
+export function tellQuotes(s: Stores): void {
+  const base = s.config.quoteMcpUrl;
+  if (!base) return;
+  const later = "its next import picks the reading up";
+  void call(base, "POST", "/api/refresh", undefined, s.fetchFn, 90_000).then(({ status, body }) => {
+    if (status !== 200) console.error(`[readings-mcp] quote-mcp answered ${status} to the refresh after a filing; ${later}.`);
+    // It answers 200 with what it couldn't refresh in errors.
+    else if (Array.isArray(body.errors) && body.errors.length) console.error(`[readings-mcp] quote-mcp couldn't refresh everything after a filing (${body.errors.join("; ")}); ${later}.`);
+  }).catch((error: Error) => console.error(`[readings-mcp] ${error.message} It wasn't told of a filing; ${later}.`));
 }
 
 const work = (uuid: string) => `reading:${uuid}`;

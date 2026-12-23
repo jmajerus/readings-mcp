@@ -29,7 +29,7 @@ import {
   pinPageLabels,
   resolveReading,
 } from "../readings.js";
-import { QuoteMcpError, adjustReaderQuote, readerQuotes, saveReaderQuote } from "../quoteMcp.js";
+import { QuoteMcpError, adjustReaderQuote, readerQuotes, saveReaderQuote, tellQuotes } from "../quoteMcp.js";
 import { replaceReadingFileStream } from "../uploads.js";
 import { RECOMMENDED_GEMINI_MODELS, clearVisionTranscription, startVisionOcr } from "../visionOcr.js";
 import { preparedCalls, sendState } from "../zoteroMcp.js";
@@ -1017,6 +1017,7 @@ export async function handleReadingsRoute(
           if (!zKey) throw new ToolError("Enter a Zotero item key.");
           const relation = (form.get("relation") === "excerpt_of" ? "excerpt_of" : "same") as ZoteroRelation;
           pinCitekey(stores, { reading: uuid, zotero_key: zKey, relation, actor });
+          tellQuotes(stores);
           redirect(res, `${back}?notice=${encodeURIComponent(`Linked Zotero item ${zKey.toUpperCase()} (${relation}).`)}`);
           return true;
         }
