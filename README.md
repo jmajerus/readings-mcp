@@ -64,6 +64,11 @@ on the LAN (`READINGS_ZOTERO_MCP_URL`; `off` leaves the calls to an agent). Pres
 Zotero** is the owner's approval. Each filing is claimed before its calls are made, so a second
 press can't make them again.
 
+Whenever a reading is filed or linked to a Zotero item (`pin_citekey`, these pages, or a sync that finds
+its `Reading-ID`), quote-mcp is asked to refresh (`POST /api/refresh`), so quotes saved from it earlier
+move to the Zotero item then. Nothing waits for that; if it fails it's logged, and quote-mcp's import,
+every 30 minutes, does it instead.
+
 Readings come in four ways, all SHA-256 deduplicated into `files/`:
 
 - **Upload.** Files dropped in `upload-reading` (`READINGS_UPLOAD_DIR`) or on the intake page.

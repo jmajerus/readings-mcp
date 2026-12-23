@@ -558,7 +558,7 @@ Stored in `/etc/readings-mcp/env` (mode `0640`, group `readings`) in production,
 | `READINGS_ZOTERO_LIBRARY` | `users/827407` | Zotero library path |
 | `READINGS_ZOTERO_API_KEY` | *(unset)* | Only if pointing directly at `api.zotero.org` |
 | `READINGS_HOLDINGS_URL` | `http://holdings-mcp.localdomain:8000` | For CSL JSON (`/api/bibliography`) & mirror refresh |
-| `READINGS_QUOTE_MCP_URL` | `http://quote-mcp.localdomain:8000` | For Reader quotes & highlights (`off` disables) |
+| `READINGS_QUOTE_MCP_URL` | `http://quote-mcp.localdomain:8000` | For Reader quotes & highlights, and told when a reading is filed (`off` disables) |
 | `READINGS_ZOTERO_MCP_URL` | `http://zotero-mcp.localdomain:8000/mcp` | For `/admin/intake` button-click Zotero filing (`off` disables) |
 | `READINGS_UPLOAD_DIR` | `/mnt/upload-reading` | NAS drop folder + browser upload target (`off` disables) |
 | `READINGS_STAGING_COLLECTION` | `Readings MCP/Staging` | Default Zotero collection for `file_reading` |

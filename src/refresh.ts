@@ -2,6 +2,7 @@ import { now } from "./db.js";
 import { indexReadings, type IndexSummary } from "./indexer.js";
 import { pollPaperless, type PaperlessPollSummary } from "./paperless.js";
 import { publishSnapshot } from "./public/snapshot.js";
+import { tellQuotes } from "./quoteMcp.js";
 import type { Stores } from "./readings.js";
 import { scanUploads, type UploadScanSummary } from "./uploads.js";
 import { syncZoteroMirror, type ZoteroSyncSummary } from "./zotero.js";
@@ -61,6 +62,7 @@ export async function refresh(
         logs.push(
           `zotero: v${zotero.fromVersion}->v${zotero.toVersion}, upserted=${zotero.upserted}, deleted=${zotero.deleted}, linked=${zotero.linked}`,
         );
+        if (zotero.linked) tellQuotes(stores);
       } catch (err) {
         zoteroError = err instanceof Error ? err.message : String(err);
         zotero = { skipped: true, error: zoteroError };

@@ -2,6 +2,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { PassThrough } from "node:stream";
 import { captureUrl } from "../capture.js";
 import { configureExcerpt, dismissIntake, fileReading, filingIdent, intakeWorklist } from "../filing.js";
+import { tellQuotes } from "../quoteMcp.js";
 import { type Stores, ToolError } from "../readings.js";
 import { refresh } from "../refresh.js";
 import { type SaveUploadResult, saveUploadStream } from "../uploads.js";
@@ -450,6 +451,7 @@ export async function handleIntakeRoute(
       const okCount = sent.filter((x) => x.ok).length;
       const errs = sent.filter((x) => !x.ok).map((x) => x.error).filter(Boolean);
       if (okCount > 0) {
+        tellQuotes(stores);
         refresh(stores, { trigger: "admin-file" }).catch(() => {});
       }
       const qs = errs.length
@@ -497,6 +499,7 @@ export async function handleIntakeRoute(
         unpaginated,
         actor,
       });
+      if (zoteroKey) tellQuotes(stores);
       const parts = [`Saved ${result.reading.reading} as shelf-book excerpt`];
       if (zoteroKey) parts.push(`linked to ${zoteroKey.toUpperCase()}`);
       if (result.labels) parts.push(`labels: ${result.labels.label_source}`);
