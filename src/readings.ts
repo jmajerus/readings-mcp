@@ -982,7 +982,11 @@ export type FilingState = "matched" | "citekey_differs" | "not_matched" | "not_c
  */
 async function refreshForFiling(stores: Stores, deadlineMs = 45_000): Promise<{ notes: string[]; pending: boolean } | null> {
   const api = stores.config.zotero.apiBase;
-  if (!api || api.toLowerCase() === "off") return null;
+  if (!api || api.toLowerCase() === "off") {
+    // The link is saved all the same, and quote-mcp has a mirror of its own.
+    tellQuotes(stores);
+    return null;
+  }
   const fetchFn = stores.fetchFn ?? fetch;
   const notes: string[] = [];
   const work = (async () => {

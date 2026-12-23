@@ -72,6 +72,12 @@ describe("telling quote-mcp a reading was filed", () => {
     expect(told).toHaveLength(1);
   });
 
+  it("after pin_citekey where this server doesn't mirror Zotero, since the link is saved all the same", async () => {
+    env.stores.config.zotero.apiBase = "off";
+    expect(await commitPin(env.stores, { reading: uuid, zotero_key: "ESSAY001" })).toMatchObject({ zotero_state: "not_checked" });
+    expect(told).toEqual([asked]);
+  });
+
   it("after a sync links a reading by the Reading-ID in Zotero, and not when a sync links none", async () => {
     await refresh(env.stores);
     expect(told).toEqual([]);
